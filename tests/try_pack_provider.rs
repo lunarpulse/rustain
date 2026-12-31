@@ -1503,9 +1503,11 @@ async fn a_held_turn_is_claimed_at_once_and_sent_only_when_it_is_released() {
     assert_eq!(events(&second.text())[2].1["delta"]["text"], "SECOND");
     assert!(!held.is_finished(), "an unreleased turn was sent");
     // A hold that is not engaged is not released; the engaged one is, once.
-    assert!(!responder.bindings().release("nothing"));
-    assert!(responder.bindings().release("gate"));
-    assert!(!responder.bindings().release("gate"));
+    assert!(!responder.bindings().release("nothing").await);
+    // The release returns once the provider took it: the scene can end at once after it.
+    assert!(responder.bindings().release("gate").await);
+    responder.bindings().end_scene();
+    assert!(!responder.bindings().release("gate").await);
     let first = held.await.unwrap();
     assert_eq!(events(&first.text())[2].1["delta"]["text"], "FIRST");
     assert!(responder.stopped().is_none());
@@ -1529,6 +1531,84 @@ async fn a_stop_while_a_turn_is_held_answers_it_with_the_desync_and_never_its_sc
     let reply = held.await.unwrap();
     assert!(is_desync(&reply), "{}", reply.text());
     assert!(!reply.text().contains("FIRST"));
+}
+
+#[tokio::test]
+async fn an_unreleased_hold_stops_the_run_at_its_bound_and_never_sends_the_turn() {
+    let responder = start(
+        "hold",
+        vec![script("hq", vec![held_turn("work", "gate", "FIRST")])],
+    )
+    .await
+    .unwrap();
+    responder.set_hold_bound(std::time::Duration::from_millis(200));
+    let hq = responder.addr("hq").unwrap();
+    let reply = post(hq, "hq", &ask("work")).await;
+    assert!(is_desync(&reply), "{}", reply.text());
+    assert!(!reply.text().contains("FIRST"));
+    assert_eq!(
+        responder.stopped().map(|stop| stop.cause),
+        Some(StopCause::HoldTimeout {
+            name: "gate".to_owned()
+        })
+    );
+    assert!(
+        !responder.bindings().release("gate").await,
+        "nothing to release"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_that_races_a_release_is_never_followed_by_the_script() {
+    let responder = start(
+        "hold",
+        vec![script("hq", vec![held_turn("work", "gate", "FIRST")])],
+    )
+    .await
+    .unwrap();
+    let hq = responder.addr("hq").unwrap();
+    let held = tokio::spawn(async move { post(hq, "hq", &ask("work")).await });
+    until_held(&responder, "gate").await;
+    // The stop is already set when the release is: the stop wins and the release is refused.
+    responder.stop(StopCause::Ended {
+        reason: "the run ended".to_owned(),
+    });
+    let bindings = responder.bindings();
+    assert!(!bindings.release("gate").await);
+    let reply = held.await.unwrap();
+    assert!(is_desync(&reply) && !reply.text().contains("FIRST"));
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_a_held_request_cannot_sustain_a_release() {
+    let responder = start(
+        "hold",
+        vec![script("hq", vec![held_turn("work", "gate", "FIRST")])],
+    )
+    .await
+    .unwrap();
+    let hq = responder.addr("hq").unwrap();
+    let key = responder.key("hq").unwrap().to_owned();
+    let body = ask("work").to_string();
+    let mut stream = TcpStream::connect(hq).await.unwrap();
+    let head = format!(
+        "POST /v1/messages HTTP/1.1\r\nhost: {hq}\r\nx-api-key: {key}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    until_held(&responder, "gate").await;
+    drop(stream);
+    for _ in 0..500 {
+        if responder.stopped().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        responder.stopped().map(|stop| stop.cause),
+        Some(StopCause::Undelivered)
+    );
+    assert!(!responder.bindings().release("gate").await);
 }
 
 #[tokio::test]

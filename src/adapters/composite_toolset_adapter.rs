@@ -179,7 +179,22 @@ fn unsupported_launch_options(tool: &str, input: &serde_json::Value) -> Option<S
         .filter(|key| !matches!(*key, "description" | "prompt"))
         .collect();
     if extra.is_empty() {
-        return None;
+        // Both are literal, non-blank text: a blank or mistyped one starts nothing.
+        let wrong: Vec<&str> = ["description", "prompt"]
+            .into_iter()
+            .filter(|key| {
+                object
+                    .get(*key)
+                    .is_some_and(|value| value.as_str().is_none_or(|text| text.trim().is_empty()))
+            })
+            .collect();
+        if wrong.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "Subagent launch refused: {} must be non-empty text. Nothing was started.",
+            wrong.join(" and ")
+        ));
     }
     extra.sort_unstable();
     Some(format!(

@@ -1474,7 +1474,8 @@ async fn a_profile_that_narrows_the_worker_holds_it_to_the_file_tools_at_dispatc
         let mut offered = tool_names(&requests[1]);
         offered.sort();
         if confined {
-            assert_eq!(offered, ["Edit", "Read", "Write"], "the worker's tools");
+            // Dispatch first: the scripted call asks for a tool the worker was never offered,
+            // and nothing of it may run or be answered as run, whatever was advertised.
             let second = requests
                 .iter()
                 .filter(|r| is_worker_request(r))
@@ -1485,12 +1486,68 @@ async fn a_profile_that_narrows_the_worker_holds_it_to_the_file_tools_at_dispatc
                 "the command was not refused: {second}"
             );
             assert!(!marker.exists(), "a command ran in a confined worker");
+            assert_eq!(offered, ["Edit", "Read", "Write"], "the worker's tools");
         } else {
             assert!(offered.iter().any(|n| n == "Bash"), "{offered:?}");
             assert!(marker.exists(), "the control's command did not run");
         }
         fx.stop().await;
     }
+}
+
+/// A profile that turns delegation off offers no `task`, and a model that calls one anyway
+/// starts nothing; a launch of a plain worker with a blank prompt is refused at dispatch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegation_off_starts_nothing_and_a_blank_launch_is_refused_at_dispatch() {
+    let off = profile_toml(PROFILE, "coding", None).replace(
+        "adapter = \"composite\"",
+        "adapter = \"composite\"\nconfig = { delegation = { enabled = false } }",
+    );
+    let mut fx = Fx::start_profile("", &off).await;
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    fx.stub.script(1, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the turn",
+            |_| Some(ApprovalOutcome::Once),
+            |w| w.completes >= 1,
+        )
+        .await;
+    let requests = fx.requests();
+    assert!(!tool_names(&requests[0]).iter().any(|n| n == "task"));
+    assert_eq!(requests.len(), 2, "an unexpected worker request");
+    fx.stop().await;
+
+    let mut fx = Fx::start("").await;
+    for (index, input) in [
+        json!({"description": "d", "prompt": "  "}),
+        json!({"description": 3, "prompt": "p"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fx.stub
+            .script(index * 2, Reply::tool_use("blank", "task", &input));
+        fx.stub.script(index * 2 + 1, Reply::text(PARENT_DONE));
+    }
+    let mut writer = fx.writer().await;
+    for turn in 1..=2 {
+        writer.say(PROMPT).await;
+        writer
+            .pump(
+                "the turn",
+                |_| Some(ApprovalOutcome::Once),
+                |w| w.completes >= turn,
+            )
+            .await;
+    }
+    let requests = fx.requests();
+    assert_eq!(requests.len(), 4, "an unexpected worker request");
+    assert!(mentions(&requests[1], "non-empty text"), "{}", requests[1]);
+    assert!(mentions(&requests[3], "non-empty text"), "{}", requests[3]);
+    fx.stop().await;
 }
 
 /// A narrowing the daemon cannot read is not guessed at: the daemon does not start with it.
@@ -1500,6 +1557,7 @@ async fn a_narrowing_the_daemon_cannot_read_is_refused_at_boot() {
         "config = { delegation = { leaf_tools = [] } }",
         "config = { delegation = { leaf_tools = [\"Read\", 7] } }",
         "config = { delegation = { leaf_tools = [\"Read\"], isolate = true } }",
+        "config = { delegation = { enabled = \"no\" } }",
     ] {
         let profile = profile_toml(PROFILE, "coding", None).replace(
             "adapter = \"composite\"",

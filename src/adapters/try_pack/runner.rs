@@ -174,6 +174,10 @@ pub struct ReplayOptions {
     /// binding is answered `deny` instead of what the scene says. The scene then has to fail
     /// at the wait that depended on it.
     pub deny: Option<String>,
+    /// A control for the interrupt witness, not a flag of the command: the `overlap` of this
+    /// hold is reached but never releases it, so the run stays at the outstanding worker
+    /// request until it is stopped from outside.
+    pub stall: Option<String>,
 }
 
 /// Why a step did not happen.
@@ -260,10 +264,17 @@ fn profile_files(actor: &str, ids: &[(String, String)]) -> Vec<(PathBuf, String)
         .map(|tool| format!("\"{tool}\""))
         .collect::<Vec<_>>()
         .join(", ");
+    // Only hq delegates: srv's daemon offers no `task` at all, so the daemon itself refuses
+    // what the scripts check ahead of the run.
+    let delegation = if actor == HQ {
+        format!("leaf_tools = [{leaf_tools}]")
+    } else {
+        "enabled = false".to_owned()
+    };
     let mut profile = format!(
         "name = \"conv\"\ndescription = \"the try-it run: coding plus the conversation opt-in\"\n\
          extends = \"coding\"\n\n[tools]\nadapter = \"composite\"\n\n\
-         [tools.config.delegation]\nleaf_tools = [{leaf_tools}]\n\n\
+         [tools.config.delegation]\n{delegation}\n\n\
          [tools.config.conversation]\nenabled = true\n",
     );
     for (other, id) in ids {
@@ -315,7 +326,8 @@ pub(super) fn end_provider(responder: &Responder, reason: &str) {
 /// Refuse a pack that can start a tool child: its teardown does not reach one (F267B-1). The
 /// one delegation allowed is hq's foreground `task` of exactly a description and a prompt, whose
 /// worker holds [`WORKER_TOOLS`] alone: it runs in the daemon, in the run's own process tree,
-/// and starts no process.
+/// and the model can choose no process for it (the sandbox's own file helper may start inside
+/// the daemon and is covered by the run's teardown).
 fn refuse_tool_children(plan: &[&Scene]) -> Result<(), String> {
     for scene in plan {
         for (actor, persona) in scene.personas.present() {
@@ -351,6 +363,12 @@ fn refuse_tool_children(plan: &[&Scene]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether one frame of hq's pane shows an overlap: every wanted text on it and no decision
+/// card in front or queued, so that a count of things waiting is not a card's.
+fn overlap_shows(screen: &str, wanted: &[String], no_decision: bool) -> bool {
+    no_decision && !wanted.is_empty() && wanted.iter().all(|text| screen.contains(text.as_str()))
 }
 
 /// A link token on a screen whose rows are `cols` wide: the token, joined across the rows a
@@ -562,6 +580,8 @@ pub async fn replay(options: ReplayOptions) -> Result<RunLedger, String> {
             cut_ask: None,
             answered_asks: Vec::new(),
             deny: options.deny.clone(),
+            stall: options.stall.clone(),
+            reply_checks: Vec::new(),
             ledger: &mut ledger,
         };
         player.play(&plan, &options).await
@@ -609,6 +629,11 @@ struct Player<'a> {
     /// The binding whose decision is answered `deny` whatever the scene says (a negative
     /// control).
     deny: Option<String>,
+    /// The hold whose overlap never releases (a control).
+    stall: Option<String>,
+    /// Asks answered in this scene: asker, answerer, handle. Each must still have exactly one
+    /// reply when the scene ends.
+    reply_checks: Vec<(String, String, String)>,
     ledger: &'a mut RunLedger,
 }
 
@@ -807,9 +832,21 @@ impl Player<'_> {
 
     async fn scene(&mut self, scene: &Scene, done: &mut usize) -> Done {
         self.begin(scene)?;
+        self.reply_checks.clear();
         for step in &scene.steps {
             self.step(step).await?;
             *done += 1;
+        }
+        // The reply is delivered once and stays once: nothing of the scene made a second one.
+        for (asker, answerer, handle) in &self.reply_checks {
+            let found = receipt(&self.responder.seen(), asker, answerer, handle);
+            if found.replies != 1 {
+                return Err(Fail::Step(format!(
+                    "{} replies to the ask {handle} reached {asker}'s model by the end of the \
+                     scene; exactly one was expected",
+                    found.replies
+                )));
+            }
         }
         Ok(())
     }
@@ -1030,24 +1067,35 @@ impl Player<'_> {
             } => {
                 let bindings = self.bindings.clone();
                 let wanted: Vec<String> = texts.iter().map(|text| squeezed(text)).collect();
-                // One snapshot of the side's screen must show every text while the turn is
-                // still held: the two events overlap, they are not two looks at disjoint ones.
+                // One frame of hq's own pane, taken while the worker's request is held and no
+                // card is in front or queued (so the count is the ask, not a decision), must
+                // show every text: the two events overlap, they are not two looks.
                 self.until(
                     &format!(
-                        "{} on one {} screen while `{reference}` is held",
-                        texts.join(" and "),
-                        side.as_str()
+                        "{} on one hq screen while `{reference}` is held",
+                        texts.join(" and ")
                     ),
                     bound,
                     |me| {
-                        let screen = me.side_text(side);
-                        (bindings.is_held(reference)
-                            && wanted.iter().all(|text| screen.contains(text.as_str())))
-                        .then_some(())
+                        if !bindings.is_held(reference) {
+                            return None;
+                        }
+                        let pane = me.panes.get(HQ)?;
+                        let quiet = pane
+                            .port()
+                            .and_then(|client| client.current().ok())
+                            .is_some_and(|state| state.decision.is_none() && state.queued == 0);
+                        let screen = squeezed(&pane.screen_text());
+                        overlap_shows(&screen, &wanted, quiet).then_some(())
                     },
                 )
                 .await?;
-                if !bindings.release(reference) {
+                if self.stall.as_deref() == Some(reference.as_str()) {
+                    return self
+                        .until("the stalled run to be stopped", 600_000, |_| None::<()>)
+                        .await;
+                }
+                if !bindings.release(reference).await {
                     return Err(Fail::Step(format!(
                         "the turn held as `{reference}` was gone before it could be released"
                     )));
@@ -1069,7 +1117,15 @@ impl Player<'_> {
                         found.complete().then_some(found)
                     })
                     .await?;
+                if found.replies != 1 {
+                    return Err(Fail::Step(format!(
+                        "{} replies to the ask {handle} reached {asker}'s model; exactly one was expected",
+                        found.replies
+                    )));
+                }
                 self.ledger.ask(&handle, found);
+                self.reply_checks
+                    .push((asker.clone(), answerer.to_owned(), handle.clone()));
                 self.answered_asks.push(handle);
                 Ok(())
             }
@@ -1714,22 +1770,45 @@ mod tests {
     }
 
     #[test]
+    fn an_overlap_needs_every_text_on_the_one_frame_and_no_decision_in_front() {
+        let wanted = vec!["Needs you (1)".to_owned(), "Agents 1/1".to_owned()];
+        let frame = "Asks you: x · Agents 1/1 Log Needs you (1) ^X j";
+        assert!(overlap_shows(frame, &wanted, true));
+        // One of the two is missing from the frame (two looks at disjoint events).
+        assert!(!overlap_shows("Needs you (1)", &wanted, true));
+        assert!(!overlap_shows("Agents 1/1", &wanted, true));
+        // A card in front or queued: the count may be the card's, not the ask's.
+        assert!(!overlap_shows(frame, &wanted, false));
+        // Nothing asked for shows nothing.
+        assert!(!overlap_shows(frame, &[], true));
+    }
+
+    #[test]
     fn the_actors_profile_narrows_the_worker_to_the_process_free_file_tools() {
-        for actor in [HQ, SRV] {
+        let delegation = |actor: &str| -> toml::Table {
             let files = profile_files(actor, &[]);
-            let profile = &files[0].1;
-            let table: toml::Table = profile.parse().expect("the profile is TOML");
-            let leaf: Vec<&str> = table["tools"]["config"]["delegation"]["leaf_tools"]
-                .as_array()
-                .expect("leaf_tools")
-                .iter()
-                .filter_map(toml::Value::as_str)
-                .collect();
-            assert_eq!(leaf, WORKER_TOOLS, "{actor}");
-            for tool in leaf {
-                assert!(CHILDLESS_TOOLS.contains(&tool), "{tool} starts no process");
-            }
+            let table: toml::Table = files[0].1.parse().expect("the profile is TOML");
+            table["tools"]["config"]["delegation"]
+                .as_table()
+                .expect("delegation")
+                .clone()
+        };
+        let hq = delegation(HQ);
+        let leaf: Vec<&str> = hq["leaf_tools"]
+            .as_array()
+            .expect("leaf_tools")
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(leaf, WORKER_TOOLS);
+        assert!(!hq.contains_key("enabled"));
+        for tool in leaf {
+            assert!(CHILDLESS_TOOLS.contains(&tool), "{tool} is a file tool");
         }
+        // srv never delegates: its daemon offers no `task`.
+        let srv = delegation(SRV);
+        assert_eq!(srv["enabled"].as_bool(), Some(false));
+        assert!(!srv.contains_key("leaf_tools"));
     }
 
     #[test]
@@ -1803,6 +1882,7 @@ mod tests {
             watch_bound: Duration::from_secs(1),
             cut: false,
             deny: None,
+            stall: None,
         })
         .await
         .expect_err("scene 15 is not in the pack");

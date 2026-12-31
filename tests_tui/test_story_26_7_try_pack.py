@@ -148,19 +148,36 @@ def test_the_pair_scene_replays_with_both_windows_open_and_ends_clean(world):
     assert list(runtime.iterdir()) == [], "the run's directory was removed"
 
 
-def _run_pids(runtime):
-    """Every process of this run: those whose environment names a directory of the run."""
-    found = set()
+def _alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def _run_pids(runtime, launcher_pid):
+    """Every process of this run: the launcher's descendants (the sandbox's own file helper
+    included, which clears its environment) and those whose environment names a directory of
+    the run."""
+    found, parents = set(), {}
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
         try:
+            stat = (entry / "stat").read_text()
+            parents[int(entry.name)] = int(stat.rsplit(")", 1)[1].split()[1])
             environment = (entry / "environ").read_bytes()
-        except OSError:
+        except (OSError, IndexError, ValueError):
             continue
         if f"{runtime}/rustain-try-".encode() in environment:
             found.add(int(entry.name))
-    return found
+    below = {launcher_pid}
+    while True:
+        more = {pid for pid, parent in parents.items() if parent in below} - below
+        if not more:
+            break
+        below |= more
+    return found | below
 
 
 @MARK
@@ -205,7 +222,7 @@ def test_a_run_stopped_while_the_worker_works_leaves_no_process_and_no_directory
         views = _windows(binary, env, runtime)
         # The worker is working when hq's strip counts one running agent.
         views[0].expect("Agents 1/1", timeout=600)
-        alive = _run_pids(runtime)
+        alive = _run_pids(runtime, launcher.pid)
         assert alive, "the run's processes were not found"
         launcher.send_signal(sig)
         out, err = _finish(launcher, 120)
@@ -217,7 +234,7 @@ def test_a_run_stopped_while_the_worker_works_leaves_no_process_and_no_directory
     assert launcher.returncode not in (0, None), (out, err)
     assert "scene 4 notice: DID NOT HOLD" in out or "interrupted" in out or "terminated" in out \
         or "went away" in out, out
-    _wait(lambda: not (_run_pids(runtime) & alive), "the run's processes to be gone", 30)
+    _wait(lambda: not any(_alive(pid) for pid in alive), "the run's processes to be gone", 30)
     assert list(runtime.iterdir()) == []
 
 

@@ -292,6 +292,34 @@ fn a_task_of_any_other_shape_and_a_hold_without_its_release_are_rejected() {
         }
     });
     rejects_notice(&text, "at least two things");
+    // An overlap needs the earlier wait for the held request; one text may not lie inside
+    // another; only hq's pane is read; one name is one claimed request.
+    let text = edit(&|scene| {
+        let steps = scene["steps"].as_array_mut().unwrap();
+        steps.retain(|step| step["await"]["kind"] != "held");
+    });
+    rejects_notice(&text, "needs an earlier `held` wait");
+    let text = edit(&|scene| {
+        for step in scene["steps"].as_array_mut().unwrap() {
+            if step["await"]["kind"] == "overlap" {
+                step["await"]["texts"] = json!(["Needs you (1)", "Needs you"]);
+            }
+        }
+    });
+    rejects_notice(&text, "none repeats or lies inside another");
+    let text = edit(&|scene| {
+        for step in scene["steps"].as_array_mut().unwrap() {
+            if step["await"]["kind"] == "overlap" {
+                step["side"] = json!("srv");
+            }
+        }
+    });
+    rejects_notice(&text, "only hq's pane is read for an overlap");
+    let text = edit(&|scene| {
+        let turns = scene["personas"]["hq"]["turns"].as_array_mut().unwrap();
+        turns[2]["hold"] = json!("worker_hold");
+    });
+    rejects_notice(&text, "holds two turns");
 }
 
 #[test]

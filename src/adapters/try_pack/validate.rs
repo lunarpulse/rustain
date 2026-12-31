@@ -167,9 +167,27 @@ pub fn validate_scene(scene: &Scene) -> Vec<Issue> {
     let holds = declared_holds(scene);
     let mut bindings: HashMap<&str, Binding<Actor>> = HashMap::new();
     let mut released: Vec<&str> = Vec::new();
+    let mut awaited: Vec<&str> = Vec::new();
+    for (index, hold) in holds.iter().enumerate() {
+        if holds[..index].contains(hold) {
+            issues.push(Issue::new(
+                "personas",
+                format!("`{hold}` holds two turns; one name is one claimed request"),
+            ));
+        }
+    }
     for (index, step) in scene.steps.iter().enumerate() {
         let at = format!("steps[{index}]");
+        if let Operation::Await(Await::Held { reference, .. }) = &step.operation {
+            awaited.push(reference);
+        }
         if let Operation::Await(Await::Overlap { reference, .. }) = &step.operation {
+            if !awaited.contains(&reference.as_str()) {
+                issues.push(Issue::new(
+                    format!("{at}.await.ref"),
+                    format!("an `overlap` of `{reference}` needs an earlier `held` wait for it"),
+                ));
+            }
             if released.contains(&reference.as_str()) {
                 issues.push(Issue::new(
                     format!("{at}.await.ref"),
@@ -448,6 +466,22 @@ fn check_await<'a>(
                         "an overlap shows at least two things on one screen",
                     ));
                 }
+                let squeezed: Vec<String> = texts
+                    .iter()
+                    .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .collect();
+                for (index, text) in squeezed.iter().enumerate() {
+                    let other = squeezed
+                        .iter()
+                        .enumerate()
+                        .any(|(at, other)| at != index && (other.contains(text.as_str())));
+                    if other {
+                        issues.push(Issue::new(
+                            format!("{at}.texts[{index}]"),
+                            "each text of an overlap is a different thing: none repeats or lies inside another",
+                        ));
+                    }
+                }
                 for (index, text) in texts.iter().enumerate() {
                     check_text(
                         issues,
@@ -457,10 +491,19 @@ fn check_await<'a>(
                     );
                 }
             }
-            if !matches!(side, Side::Hq | Side::Srv) {
+            let needs_hq = matches!(await_, Await::Overlap { .. });
+            if !(side == Side::Hq || (!needs_hq && side == Side::Srv)) {
                 issues.push(Issue::new(
                     &at,
-                    format!("`{}` has no screen to hold or show", side.as_str()),
+                    format!(
+                        "`{}` cannot {}: only hq's pane is read for an overlap",
+                        side.as_str(),
+                        if needs_hq {
+                            "show an overlap"
+                        } else {
+                            "hold a turn"
+                        }
+                    ),
                 ));
             }
             return;

@@ -64,6 +64,8 @@ pub struct Receipt {
     pub admitted: bool,
     /// HQ's model was asked again with a reply to that message, and got its scripted turn.
     pub answered: bool,
+    /// How many distinct replies to that ask the asker's model was shown.
+    pub replies: usize,
 }
 
 impl Receipt {
@@ -99,6 +101,16 @@ pub fn receipt(seen: &[Seen], asker: &str, answerer: &str, handle: &str) -> Rece
                     .iter()
                     .any(|block| block.intent == format!("reply to {message}"))
         }),
+        replies: {
+            let intent = format!("reply to {message}");
+            let mut ids: Vec<&str> = Vec::new();
+            for block in turns(asker).flat_map(|entry| entry.peer_blocks.iter()) {
+                if block.intent == intent && !ids.contains(&block.message.as_str()) {
+                    ids.push(&block.message);
+                }
+            }
+            ids.len()
+        },
     }
 }
 
@@ -479,6 +491,25 @@ mod tests {
                 .collect(),
             handed_over: handed.iter().map(|h| (*h).to_owned()).collect(),
         }
+    }
+
+    #[test]
+    fn a_second_reply_to_the_same_ask_is_counted() {
+        let handle = "t1/m1";
+        let mut seen = vec![
+            turn("hq", true, &[], &[handle]),
+            turn("srv", true, &[("m1", "ask to the agent")], &[]),
+            turn("hq", true, &[("r1", "reply to m1")], &[]),
+        ];
+        let once = receipt(&seen, "hq", "srv", handle);
+        assert!(once.complete());
+        assert_eq!(once.replies, 1);
+        // The same reply shown again in a later request is still one.
+        seen.push(turn("hq", true, &[("r1", "reply to m1")], &[]));
+        assert_eq!(receipt(&seen, "hq", "srv", handle).replies, 1);
+        // A different message answering the same ask is a second reply.
+        seen.push(turn("hq", true, &[("r2", "reply to m1")], &[]));
+        assert_eq!(receipt(&seen, "hq", "srv", handle).replies, 2);
     }
 
     #[test]

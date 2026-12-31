@@ -720,7 +720,7 @@ async fn run_daemon_foreground(
     #[cfg(not(target_os = "linux"))]
     let sessions_binding: Option<crate::adapters::local_sessions::SessionsBinding> = None;
 
-    let leaf_tools = crate::infrastructure::composition::daemon_children::leaf_tools(&selection)
+    let policy = crate::infrastructure::composition::daemon_children::delegation_policy(&selection)
         .map_err(|error| anyhow::anyhow!("daemon profile: {error}"))?;
     let delegation = crate::infrastructure::composition::daemon_children::DaemonDelegation::new(
         workspace.clone(),
@@ -729,7 +729,7 @@ async fn run_daemon_foreground(
         event_bus.clone(),
         launch_gate::DaemonLaunchGate::new(config_swap.clone()),
         authority_slot,
-        leaf_tools,
+        policy.leaf_tools.clone(),
     );
     let core = std::sync::Arc::new(
         crate::infrastructure::composition::build_daemon_core(
@@ -747,7 +747,7 @@ async fn run_daemon_foreground(
             team_proposals.clone(),
             resolved_mcp,
             sessions_binding,
-            Some(delegation.clone()),
+            policy.enabled.then(|| delegation.clone()),
         )
         .map_err(|e| anyhow::anyhow!("composing daemon core: {e}"))?,
     );

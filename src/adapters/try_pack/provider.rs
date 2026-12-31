@@ -70,8 +70,11 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// How long one connection may take to deliver its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a held turn waits for its release before the run stops.
+/// How long a held turn waits for its release before the run stops, unless
+/// [`Responder::set_hold_bound`] says otherwise.
 const HOLD_BOUND: Duration = Duration::from_secs(60);
+/// How long a release waits for the provider to take it.
+const ACK_BOUND: Duration = Duration::from_secs(10);
 
 /// One actor's scripted turns, in the order the actor asks for them.
 #[derive(Debug, Clone)]
@@ -135,14 +138,29 @@ pub struct Bindings {
     table: Arc<Mutex<BindingTable>>,
     /// Woken whenever a hold is released.
     released: Arc<tokio::sync::Notify>,
+    /// Woken whenever the provider took a release (or gave the hold up).
+    acked: Arc<tokio::sync::Notify>,
+}
+
+/// Where the claimed request of one hold is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldState {
+    /// Claimed and waiting for its release.
+    Held,
+    /// A step released it; the provider has not taken it yet.
+    Released,
+    /// The provider took the release and is sending the turn.
+    Taken,
+    /// The request ended without being sent: the run stopped or the client left.
+    Gone,
 }
 
 #[derive(Debug, Default)]
 struct BindingTable {
     facts: BTreeMap<String, String>,
     aliases: BTreeMap<(String, String), String>,
-    /// The turns the provider claimed and holds: name to whether a step released it.
-    holds: BTreeMap<String, bool>,
+    /// The turns the provider claimed and holds, by name: each name is one claimed request.
+    holds: BTreeMap<String, HoldState>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -171,7 +189,7 @@ impl Bindings {
     pub fn end_scene(&self) {
         let mut table = locked(&self.table);
         table.facts.clear();
-        table.holds.retain(|_, released| !*released);
+        table.holds.retain(|_, state| *state == HoldState::Held);
     }
 
     fn fact(&self, name: &str) -> Option<String> {
@@ -186,33 +204,58 @@ impl Bindings {
     }
 
     /// The provider claimed the turn held as `name` and has not sent it.
-    fn engage(&self, name: &str) {
-        locked(&self.table).holds.insert(name.to_owned(), false);
+    /// `false` when a request already holds `name`: one name is one claimed request.
+    fn engage(&self, name: &str) -> bool {
+        let mut table = locked(&self.table);
+        if matches!(
+            table.holds.get(name),
+            Some(HoldState::Held | HoldState::Released)
+        ) {
+            return false;
+        }
+        table.holds.insert(name.to_owned(), HoldState::Held);
+        true
+    }
+
+    fn settle_hold(&self, name: &str, state: HoldState) {
+        locked(&self.table).holds.insert(name.to_owned(), state);
+        self.acked.notify_waiters();
     }
 
     /// Whether the turn held as `name` is claimed and still waiting for its release.
     #[must_use]
     pub fn is_held(&self, name: &str) -> bool {
-        locked(&self.table).holds.get(name) == Some(&false)
+        locked(&self.table).holds.get(name) == Some(&HoldState::Held)
     }
 
-    /// Let the turn held as `name` go. `false` when it is not held now.
-    pub fn release(&self, name: &str) -> bool {
-        let released = match locked(&self.table).holds.get_mut(name) {
-            Some(released @ false) => {
-                *released = true;
-                true
+    /// Let the turn held as `name` go, and wait until the provider took the release and is
+    /// sending it. `false` when it is not held now, or the provider did not take it (the run
+    /// stopped, the client left or the bound passed).
+    pub async fn release(&self, name: &str) -> bool {
+        {
+            let mut table = locked(&self.table);
+            match table.holds.get_mut(name) {
+                Some(state @ HoldState::Held) => *state = HoldState::Released,
+                _ => return false,
             }
-            _ => false,
-        };
-        if released {
-            self.released.notify_waiters();
         }
-        released
+        self.released.notify_waiters();
+        let deadline = tokio::time::Instant::now() + ACK_BOUND;
+        loop {
+            let acked = self.acked.notified();
+            match locked(&self.table).holds.get(name) {
+                Some(HoldState::Taken) => return true,
+                Some(HoldState::Gone) | None => return false,
+                _ => {}
+            }
+            if tokio::time::timeout_at(deadline, acked).await.is_err() {
+                return false;
+            }
+        }
     }
 
-    fn is_released(&self, name: &str) -> bool {
-        locked(&self.table).holds.get(name) == Some(&true)
+    fn hold_state(&self, name: &str) -> Option<HoldState> {
+        locked(&self.table).holds.get(name).copied()
     }
 }
 
@@ -239,7 +282,7 @@ pub enum StopCause {
     UnknownMessage,
     #[error("a scripted answer the client did not take")]
     Undelivered,
-    #[error("the turn held as `{name}` was not released within {} s", HOLD_BOUND.as_secs())]
+    #[error("the turn held as `{name}` was not released within its bound")]
     HoldTimeout { name: String },
     #[error("the listener failed: {0:?}")]
     Listener(io::ErrorKind),
@@ -355,6 +398,8 @@ struct Shared {
     shown: Mutex<BTreeMap<String, Vec<Block>>>,
     /// What `GET /v1/models` answers.
     models: String,
+    /// How long a held turn waits, in milliseconds.
+    hold_bound_ms: std::sync::atomic::AtomicU64,
 }
 
 /// The Anthropic model list of `models`: `{"data":[],"has_more":false}` when there are none.
@@ -496,6 +541,9 @@ impl Responder {
             ledger: Mutex::new(Ledger::default()),
             shown: Mutex::new(BTreeMap::new()),
             models: models_body(models),
+            hold_bound_ms: std::sync::atomic::AtomicU64::new(
+                u64::try_from(HOLD_BOUND.as_millis()).unwrap_or(u64::MAX),
+            ),
         });
         let mut addrs = BTreeMap::new();
         let mut tasks = JoinSet::new();
@@ -509,6 +557,14 @@ impl Responder {
             stopped,
             tasks,
         })
+    }
+
+    /// Change how long a held turn waits for its release before the run stops.
+    pub fn set_hold_bound(&self, bound: Duration) {
+        self.shared.hold_bound_ms.store(
+            u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// The loopback address of `actor`'s listener.
@@ -697,8 +753,14 @@ async fn serve_connection(mut stream: TcpStream, shared: Arc<Shared>, actor: Str
         }
     };
     if let Some(name) = reply.hold.take() {
-        if let Some(stopped) = hold_turn(&shared, &actor, &name, delivered_turn).await {
-            reply = stopped;
+        match hold_turn(&shared, &actor, &name, delivered_turn, &mut stream).await {
+            Held::Send => {}
+            Held::Instead(stopped) => reply = stopped,
+            Held::ClientGone => {
+                // The claimed turn was never received: the run must not go on over it.
+                shared.stop_run(&actor, delivered_turn, StopCause::Undelivered);
+                return;
+            }
         }
     }
     let head = format!(
@@ -719,25 +781,64 @@ async fn serve_connection(mut stream: TcpStream, shared: Arc<Shared>, actor: Str
     }
 }
 
-/// Wait until the step that owns the hold releases the turn `name`, the run stops, or the bound
-/// passes (which stops the run). `None` is released: send the claimed turn. `Some` is the
-/// desync answer to send instead.
-async fn hold_turn(shared: &Shared, actor: &str, name: &str, turn: usize) -> Option<Reply> {
-    shared.bindings.engage(name);
+/// What became of a held request.
+enum Held {
+    /// A step released it and the provider took the release: send the claimed turn.
+    Send,
+    /// Send this answer instead (the run stopped).
+    Instead(Reply),
+    /// The client left while the request was held.
+    ClientGone,
+}
+
+/// Wait until the step that owns the hold releases the turn `name`, the run stops, the client
+/// leaves, or the bound passes (which stops the run). A stop wins over a release that is
+/// already set: no script is sent after one.
+async fn hold_turn(
+    shared: &Shared,
+    actor: &str,
+    name: &str,
+    turn: usize,
+    stream: &mut TcpStream,
+) -> Held {
+    let bindings = &shared.bindings;
+    if !bindings.engage(name) {
+        shared.stop_run(
+            actor,
+            turn,
+            StopCause::HoldTimeout {
+                name: name.to_owned(),
+            },
+        );
+    }
     let mut stopped = shared.stop.subscribe();
-    let deadline = tokio::time::Instant::now() + HOLD_BOUND;
+    let bound = Duration::from_millis(
+        shared
+            .hold_bound_ms
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let deadline = tokio::time::Instant::now() + bound;
+    let mut byte = [0u8; 1];
     loop {
-        let released = shared.bindings.released.notified();
-        if shared.bindings.is_released(name) {
-            return None;
-        }
+        let released = bindings.released.notified();
         if let Some(stop) = shared.stopped() {
+            bindings.settle_hold(name, HoldState::Gone);
             let message = format!("the run has stopped: {stop}");
-            return Some(Reply::sse(desync_sse(&message)));
+            return Held::Instead(Reply::sse(desync_sse(&message)));
+        }
+        if bindings.hold_state(name) == Some(HoldState::Released) {
+            bindings.settle_hold(name, HoldState::Taken);
+            return Held::Send;
         }
         tokio::select! {
             () = released => {}
             _ = stopped.changed() => {}
+            read = stream.read(&mut byte) => {
+                if matches!(read, Ok(0) | Err(_)) {
+                    bindings.settle_hold(name, HoldState::Gone);
+                    return Held::ClientGone;
+                }
+            }
             () = tokio::time::sleep_until(deadline) => {
                 shared.stop_run(
                     actor,

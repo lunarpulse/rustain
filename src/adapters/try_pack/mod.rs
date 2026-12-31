@@ -426,6 +426,7 @@ async fn replay(selection: Selection) -> i32 {
         watch_bound: std::time::Duration::from_secs(900),
         cut: false,
         deny: None,
+        stall: None,
     };
     match runner::replay(options).await {
         Err(sentence) => {

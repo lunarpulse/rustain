@@ -50,26 +50,38 @@ pub fn revoke_hook(slot: &AuthoritySlot) -> Arc<dyn Fn(&AgentId) + Send + Sync> 
 /// narrows what the worker definition already holds; every other key, an empty or non-string
 /// list and a blank name is an error, so a daemon never starts with a confinement it
 /// misread.
-pub fn leaf_tools(
+pub fn delegation_policy(
     selection: &crate::domain::models::profile::ProfileSelection,
-) -> Result<Option<Vec<String>>, String> {
+) -> Result<DelegationPolicy, String> {
     let Some(section) = selection
         .dimensions
         .get(&crate::domain::models::PortDimension::Tools)
         .and_then(|reference| reference._config.as_ref())
         .and_then(|tools| tools.get("delegation"))
     else {
-        return Ok(None);
+        return Ok(DelegationPolicy::default());
     };
     let bad = |why: &str| format!("[tools.config.delegation]: {why}");
     let table = section
         .as_table()
         .ok_or_else(|| bad("delegation must be a table"))?;
-    if let Some(unknown) = table.keys().find(|key| key.as_str() != "leaf_tools") {
+    if let Some(unknown) = table
+        .keys()
+        .find(|key| !matches!(key.as_str(), "leaf_tools" | "enabled"))
+    {
         return Err(bad(&format!("unknown key {unknown}")));
     }
+    let enabled = match table.get("enabled") {
+        None => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| bad("enabled must be true or false"))?,
+    };
     let Some(list) = table.get("leaf_tools") else {
-        return Ok(None);
+        return Ok(DelegationPolicy {
+            enabled,
+            leaf_tools: None,
+        });
     };
     let names: Vec<String> = list
         .as_array()
@@ -83,7 +95,28 @@ pub fn leaf_tools(
     if names.is_empty() || names.iter().any(|name| name.trim().is_empty()) {
         return Err(bad("leaf_tools must name at least one tool, none blank"));
     }
-    Ok(Some(names))
+    Ok(DelegationPolicy {
+        enabled,
+        leaf_tools: Some(names),
+    })
+}
+
+/// What a profile says of the daemon's local worker: whether it is offered at all
+/// (`enabled`, default true; `false` offers no `task` and starts nothing) and the tools it
+/// holds if narrowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationPolicy {
+    pub enabled: bool,
+    pub leaf_tools: Option<Vec<String>>,
+}
+
+impl Default for DelegationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            leaf_tools: None,
+        }
+    }
 }
 
 /// What the first activity admits: the spool children write to and the authority they are
