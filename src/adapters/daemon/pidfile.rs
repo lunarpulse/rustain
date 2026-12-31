@@ -474,6 +474,24 @@ pub fn check_running(pid_path: &Path) -> GuardOutcome {
     }
 }
 
+/// A stopping daemon that could not prove its delegated work ended leaves this record beside
+/// its PID file, naming itself: `daemon stop` reads it once the process is gone and does not
+/// report a clean stop.
+pub fn mark_unproved(pid_path: &Path) {
+    let _ = std::fs::write(
+        pid_path.with_extension("unproved"),
+        std::process::id().to_string(),
+    );
+}
+
+/// Whether daemon `pid` left the unproved-stop record; the record is consumed.
+pub fn take_unproved(pid_path: &Path, pid: u32) -> bool {
+    let path = pid_path.with_extension("unproved");
+    let named = std::fs::read_to_string(&path).is_ok_and(|body| body.trim() == pid.to_string());
+    let _ = std::fs::remove_file(path);
+    named
+}
+
 /// Remove the PID file, ignoring "not found".
 pub fn remove(pid_path: &Path) {
     let _ = std::fs::remove_file(pid_path);
@@ -481,6 +499,21 @@ pub fn remove(pid_path: &Path) {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn an_unproved_stop_record_is_read_once_and_only_for_its_own_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("daemon.pid");
+        assert!(!take_unproved(&pid_path, std::process::id()));
+        mark_unproved(&pid_path);
+        assert!(
+            !take_unproved(&pid_path, std::process::id() + 1),
+            "another daemon's"
+        );
+        mark_unproved(&pid_path);
+        assert!(take_unproved(&pid_path, std::process::id()));
+        assert!(!take_unproved(&pid_path, std::process::id()), "consumed");
+    }
+
     use super::*;
 
     fn sample(pid: u32) -> DaemonPidFile {

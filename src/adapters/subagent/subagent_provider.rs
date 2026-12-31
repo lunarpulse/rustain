@@ -456,6 +456,9 @@ pub struct SubagentProvider {
     /// host narrows them. Advertised and executed as the worker definition's allowlist, so a
     /// call outside it is refused at dispatch whatever the model asks for.
     leaf_tools: Option<Vec<String>>,
+    /// A gated host whose sandbox does not confine command children offers its worker no
+    /// command tool (Story 26.11).
+    commands_withheld: bool,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -500,20 +503,28 @@ use crate::infrastructure::subagent::node_recovery::DAEMON_WORKER_LABEL;
 /// steer anything outside the workspace and the writer's cards (shared memory, plans, skill
 /// activation, questions to a terminal that is not there). Advertised and executed under the
 /// same exclusion, like any agent definition's.
-fn daemon_worker_def() -> crate::domain::models::agent::AgentDef {
+fn daemon_worker_def(without_commands: bool) -> crate::domain::models::agent::AgentDef {
     let mut def = crate::domain::models::agent::AgentDef::default_worker();
+    let commands: &[&str] = if without_commands {
+        &["Bash", "bash"]
+    } else {
+        &[]
+    };
     def.exclude_tools = Some(
-        [
-            "remember",
-            "remember_fact",
-            "propose_plan",
-            "exit_plan_mode",
-            "activate_skill",
-            "AskUserQuestion",
-            "propose_team_message",
-        ]
-        .map(str::to_owned)
-        .to_vec(),
+        commands
+            .iter()
+            .copied()
+            .chain([
+                "remember",
+                "remember_fact",
+                "propose_plan",
+                "exit_plan_mode",
+                "activate_skill",
+                "AskUserQuestion",
+                "propose_team_message",
+            ])
+            .map(str::to_owned)
+            .collect(),
     );
     def
 }
@@ -750,6 +761,7 @@ impl SubagentProvider {
             owned: None,
             launch_gate: None,
             leaf_tools: None,
+            commands_withheld: false,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
@@ -768,6 +780,12 @@ impl SubagentProvider {
     #[must_use]
     pub fn with_launch_gate(mut self, gate: Arc<dyn crate::domain::ports::LaunchGate>) -> Self {
         self.launch_gate = Some(gate);
+        self
+    }
+
+    /// The worker of a gated host is offered no command tool.
+    pub fn without_commands(mut self) -> Self {
+        self.commands_withheld = true;
         self
     }
 
@@ -1500,16 +1518,26 @@ impl SubagentProvider {
         parent_ctx_tokens: u32,
     ) -> Result<ResolvedLaunch, ToolResult> {
         // 2. Resolve agent definition
-        let agent_def = if let Some(stype) = subagent_type {
+        // A gated host's worker is always its own restricted one: a named agent is not offered.
+        let agent_def = if self.launch_gate.is_some() {
+            let mut def = daemon_worker_def(self.commands_withheld);
+            // A profile may only narrow what the worker holds (replay confinement).
+            if let Some(leaf) = &self.leaf_tools {
+                def.allowed_tools = Some(match def.allowed_tools.take() {
+                    Some(held) => held
+                        .into_iter()
+                        .filter(|tool| leaf.contains(tool))
+                        .collect(),
+                    None => leaf.clone(),
+                });
+            }
+            def
+        } else if let Some(stype) = subagent_type {
             let guard = self.agent_registry.read().await;
             guard.find(stype).cloned().unwrap_or_else(|| {
                 tracing::warn!(subagent_type = %stype, "Agent definition not found — falling back to default worker");
                 crate::domain::models::agent::AgentDef::default_worker()
             })
-        } else if self.launch_gate.is_some() {
-            let mut def = daemon_worker_def();
-            def.allowed_tools.clone_from(&self.leaf_tools);
-            def
         } else {
             crate::domain::models::agent::AgentDef::default_worker()
         };

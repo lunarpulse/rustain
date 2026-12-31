@@ -31,6 +31,9 @@ pub(super) struct AssistantTurnBuffer {
     calls: Vec<ToolCallInfo>,
     replay: Vec<ProviderReplayItem>,
     committed: Vec<String>,
+    /// A delegated worker answered in this operator turn (Story 26.11): every row the turn
+    /// commits carries [`ContentBlockType::OperatorPrivateTurn`].
+    private: bool,
 }
 
 impl AssistantTurnBuffer {
@@ -218,9 +221,11 @@ impl AttachServer {
                     self.commit_assistant_turn(turn, stop_reason).await;
                     turn.clear();
                 }
+                self.mark_private_turn(turn).await;
                 if *stop_reason != StopReason::ToolUse {
                     // The operator turn is over: its results have all arrived.
                     turn.committed.clear();
+                    turn.private = false;
                 }
                 if let Some(router) = &self.urgency_router {
                     let queued = router.idle_queue_snapshot().await;
@@ -244,10 +249,13 @@ impl AttachServer {
                 is_error,
                 diff,
                 images,
+                writer_only,
                 ..
             } => {
+                turn.private |= *writer_only;
                 self.attach_tool_result(turn, id, content, *is_error, diff, images)
                     .await;
+                self.mark_private_turn(turn).await;
                 self.operator_turn_active.store(true, Ordering::Release);
             }
             _ => {}
@@ -350,6 +358,33 @@ impl AttachServer {
         conversation.updated_at = crate::domain::models::session_meta::now_unix();
         if let Err(error) = self.core.storage.save_conversation(&conversation).await {
             tracing::warn!(%error, "persisting a tool result failed");
+        }
+    }
+
+    /// Mark every row this turn has committed as the writer's alone once a worker has answered
+    /// in it, and save when a row changed (a restart keeps the marking).
+    async fn mark_private_turn(&self, turn: &AssistantTurnBuffer) {
+        if !turn.private {
+            return;
+        }
+        let mut conversation = self.conversation.lock().await;
+        let mut changed = false;
+        for row in conversation
+            .messages
+            .iter_mut()
+            .filter(|row| turn.committed.contains(&row.id))
+        {
+            if !row
+                .content_blocks
+                .contains(&ContentBlockType::OperatorPrivateTurn)
+            {
+                row.content_blocks
+                    .push(ContentBlockType::OperatorPrivateTurn);
+                changed = true;
+            }
+        }
+        if changed && let Err(error) = self.core.storage.save_conversation(&conversation).await {
+            tracing::warn!(%error, "persisting the private-turn marking failed");
         }
     }
 

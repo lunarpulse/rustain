@@ -22,7 +22,7 @@ use crate::adapters::daemon::attach_audience::{own_receipt, withheld_from_peer, 
 use crate::adapters::daemon::protocol::AttachMode;
 use crate::adapters::daemon::protocol::{ConnectionTier, DaemonFrame};
 use crate::domain::events::AppEvent;
-use crate::domain::models::ChannelLinkState;
+use crate::domain::models::{ChannelLinkState, StopReason, StreamChunk};
 use crate::domain::ports::{ChannelPort, EventEmitter};
 use crate::infrastructure::runtime::event_bus::{ChannelEmitter, RawEventKind};
 
@@ -41,7 +41,34 @@ impl ConnRegistry {
         if is_channel_link(frame) {
             self.channel_link = Some(frame.clone());
         }
-        let writer_only = writer_only(frame);
+        // Story 26.11: once a worker has answered in the open turn, the turn's own content is
+        // the writer's alone (the answer may quote an instruction given in private).
+        let chunk = match frame {
+            DaemonFrame::Event(event) => match &event.kind {
+                RawEventKind::Provider(chunk) => Some(chunk),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.private_turn |= chunk.is_some_and(|chunk| chunk.is_writer_only());
+        let turn_content = chunk.is_some_and(|chunk| {
+            matches!(
+                chunk,
+                StreamChunk::Text { .. }
+                    | StreamChunk::Thinking { .. }
+                    | StreamChunk::ToolUse { .. }
+                    | StreamChunk::ToolResult { .. }
+            )
+        });
+        let writer_only = writer_only(frame) || (self.private_turn && turn_content);
+        if let Some(StreamChunk::TurnComplete {
+            stop_reason,
+            explicit_terminal,
+        }) = chunk
+            && stop_reason.clone().when_explicit(*explicit_terminal) != StopReason::ToolUse
+        {
+            self.private_turn = false;
+        }
         let mut dead = Vec::new();
         for tier in [ConnectionTier::TrustedLocal, ConnectionTier::Peer] {
             // Story C-3 (AD-12): MCP connection status goes to TrustedLocal only; so does the

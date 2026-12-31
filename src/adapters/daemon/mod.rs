@@ -758,15 +758,13 @@ async fn run_daemon_foreground(
     let conversation = std::sync::Arc::new(tokio::sync::Mutex::new(
         load_or_new_conversation(core.storage.as_ref()).await?,
     ));
-    // The note first, then the settling: a restart between the two finds the workers still
-    // lost and says it again, never the reverse.
+    // The note first, durably, then the settling: a restart between the two finds the workers
+    // still lost, and its note is not written twice.
     if !interrupted.is_empty() {
-        note_interrupted_children(&conversation, core.storage.as_ref(), interrupted.len()).await;
-        crate::infrastructure::subagent::NodeRecovery::cancel_lost_workers(
-            &node_tree,
-            &interrupted,
-        )
-        .await;
+        let noted =
+            note_interrupted_children(&conversation, core.storage.as_ref(), &interrupted).await;
+        crate::infrastructure::subagent::NodeRecovery::cancel_lost_workers(&node_tree, &noted)
+            .await;
     }
 
     // The recall provider stays the offline no-op (a real backend arrives with
@@ -2290,6 +2288,12 @@ async fn run_daemon_stop(workspace: PathBuf) -> Result<()> {
         if !pidfile::process_alive(pf.pid) {
             pidfile::remove(&pid_path);
             socket::cleanup(&pf.socket_path);
+            if pidfile::take_unproved(&pid_path, pf.pid) {
+                anyhow::bail!(
+                    "Daemon exited (PID: {}), but a delegated worker could not be proved ended: it may still be running or have left processes behind. Check before relying on the stop.",
+                    pf.pid
+                );
+            }
             println!("Daemon stopped (PID: {}).", pf.pid);
             return Ok(());
         }
@@ -2483,38 +2487,58 @@ fn now_unix() -> u64 {
 #[cfg(unix)]
 const INTERRUPTED_BY_RESTART: &str = "Interrupted by restart; not resumed";
 
+/// One note per lost worker, keyed by the worker's own id so a repeat after a restart adds
+/// none. Returns the workers whose note is durable: only those may be settled, so a failed
+/// save loses no note (the next boot finds the worker still lost and tries again).
 #[cfg(unix)]
 async fn note_interrupted_children(
     conversation: &std::sync::Arc<tokio::sync::Mutex<crate::domain::models::Conversation>>,
     storage: &dyn crate::domain::ports::StoragePort,
-    count: usize,
-) {
+    lost: &[crate::domain::models::AgentId],
+) -> Vec<crate::domain::models::AgentId> {
     use crate::domain::models::{
         Authorship, ChannelKind, ChatMessage, MessageRole, SendAuthorization,
     };
     let mut conv = conversation.lock().await;
-    conv.messages.push(ChatMessage {
-        id: crate::domain::models::generate_message_id(),
-        role: MessageRole::System,
-        content: format!(
-            "{INTERRUPTED_BY_RESTART}: {count} delegated worker(s) were still running when the daemon stopped. Their earlier results stay as recorded; none was restarted."
-        ),
-        content_blocks: vec![],
-        tool_calls: vec![],
-        created_at: crate::domain::models::session_meta::now_unix(),
-        token_count: None,
-        stop_reason: None,
-        synthetic: true,
-        images: vec![],
-        origin: ChannelKind::Terminal,
-        authorship: Authorship::HumanWritten,
-        send_authorization: SendAuthorization::Unknown,
-        retracted_at_ms: None,
-        history_source: Default::default(),
-    });
-    if let Err(error) = storage.save_conversation(&conv).await {
-        tracing::warn!(%error, "daemon: persisting the interrupted-children note failed");
+    let noted = |conv: &crate::domain::models::Conversation, id: &str| {
+        conv.messages
+            .iter()
+            .any(|m| m.content.starts_with(INTERRUPTED_BY_RESTART) && m.content.contains(id))
+    };
+    let before = conv.messages.len();
+    for id in lost {
+        let name = id.to_string();
+        if noted(&conv, &name) {
+            continue;
+        }
+        conv.messages.push(ChatMessage {
+            id: crate::domain::models::generate_message_id(),
+            role: MessageRole::System,
+            content: format!(
+                "{INTERRUPTED_BY_RESTART}: delegated worker {name} was still running when the daemon stopped. Its earlier results stay as recorded; it was not restarted."
+            ),
+            content_blocks: vec![],
+            tool_calls: vec![],
+            created_at: crate::domain::models::session_meta::now_unix(),
+            token_count: None,
+            stop_reason: None,
+            synthetic: true,
+            images: vec![],
+            origin: ChannelKind::Terminal,
+            authorship: Authorship::HumanWritten,
+            send_authorization: SendAuthorization::Unknown,
+            retracted_at_ms: None,
+            history_source: Default::default(),
+        });
     }
+    if conv.messages.len() > before
+        && let Err(error) = storage.save_conversation(&conv).await
+    {
+        tracing::warn!(%error, "daemon: persisting the interrupted-workers note failed; the workers stay unsettled");
+        conv.messages.truncate(before);
+        return Vec::new();
+    }
+    lost.to_vec()
 }
 
 /// Story 12.2b AC4 — restore the daemon's per-process conversation from the

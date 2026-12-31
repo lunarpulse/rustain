@@ -133,6 +133,9 @@ pub struct InstallParts<'a> {
     pub sandbox_policy: Arc<tokio::sync::RwLock<SandboxPolicy>>,
     pub ledger: Arc<dyn UsageLedgerPort>,
     pub config: Arc<arc_swap::ArcSwap<AppConfig>>,
+    /// The sandbox confines the commands a child starts; without it the worker has no command
+    /// tool.
+    pub commands_confined: bool,
 }
 
 impl DaemonDelegation {
@@ -244,6 +247,7 @@ impl DaemonDelegation {
         // attempt writes its own receipt to the session ledger.
         let (runner, _) = with_configured_limits(runner, &config, true);
         let runner: Arc<dyn crate::domain::ports::SubagentRunner> = Arc::new(runner);
+        let commands_confined = parts.commands_confined;
         let provider = foreground_provider(
             runner,
             Arc::new(self.node_tree.clone()),
@@ -257,6 +261,11 @@ impl DaemonDelegation {
             true,
         )
         .with_launch_gate(self.gate.clone());
+        let provider = if commands_confined {
+            provider
+        } else {
+            provider.without_commands()
+        };
         let provider = Arc::new(match &self.leaf_tools {
             Some(tools) => provider.with_leaf_tools(tools.clone()),
             None => provider,
@@ -305,6 +314,10 @@ impl RuntimeLifecycle for DaemonDelegation {
         // The worker's commands: every process group is ended and waited for; one that could
         // not be proved gone makes the stop an unclean one.
         installed.child_tools.settle_commands().await == 0
+    }
+
+    fn close(&self) {
+        self.gate.close();
     }
 
     async fn shutdown(&self) -> bool {

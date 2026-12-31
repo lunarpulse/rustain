@@ -1820,6 +1820,10 @@ pub fn build_daemon_core(
                         sandbox_policy: ctx.sandbox_policy.clone(),
                         ledger: usage_ledger.clone(),
                         config: config.clone(),
+                        // Landlock (or another enforcing backend) is what confines a command's
+                        // children; under the no-op sandbox the worker has no command tool.
+                        commands_confined: ctx.sandbox_slot.load().kind()
+                            != crate::domain::models::sandbox::SandboxAdapterKind::NoOp,
                     });
                 }
                 // Story C-3 (AD-3) — start the MCP servers LAST: every fallible

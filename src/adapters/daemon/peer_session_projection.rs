@@ -28,7 +28,7 @@
 //! `event_bus::public_transcript_message` (provider call ids, private team
 //! proposal calls, task-handoff headers) are applied first, by reuse.
 
-use crate::infrastructure::runtime::event_bus::public_transcript_message;
+use crate::infrastructure::runtime::event_bus::audience_transcript_message;
 
 use super::protocol::{AttachSnapshot, MAX_FRAME_BYTES, ToolInputWithheld, WithheldToolInput};
 use crate::domain::models::{
@@ -216,7 +216,10 @@ pub(super) fn project_peer_session(
     let mut transcript: Vec<ChatMessage> = Vec::with_capacity(snapshot.transcript.len());
     for message in &snapshot.transcript {
         if answer_established(message) {
-            transcript.push(project_message(&public_transcript_message(message)));
+            // A peer is never the writer: an operator-private turn keeps its place only.
+            transcript.push(project_message(&audience_transcript_message(
+                message, false,
+            )));
         } else {
             refused_rows += 1;
         }
@@ -492,6 +495,18 @@ mod tests {
                 .iter()
                 .any(|b| matches!(b, ContentBlockType::Thinking(_)))
         );
+    }
+
+    #[test]
+    fn an_operator_private_turn_keeps_its_place_and_none_of_its_words() {
+        let mut m = message("m1", "SENTINEL-WORKER-ANSWER");
+        m.tool_calls = tool_message("m1").tool_calls;
+        m.content_blocks.push(ContentBlockType::OperatorPrivateTurn);
+        let view = project_peer_session(&snapshot(vec![m]), &[]).unwrap();
+        assert_eq!(view.transcript.len(), 1);
+        assert!(view.transcript[0].tool_calls.is_empty());
+        let shown = serde_json::to_string(&view.transcript).unwrap();
+        assert!(!shown.contains("SENTINEL-WORKER-ANSWER"), "{shown}");
     }
 
     #[test]

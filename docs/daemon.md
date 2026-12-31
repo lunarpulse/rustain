@@ -700,7 +700,12 @@ What starts a worker, and what does not:
   agent, a resumed or background task, a model hint, an isolation request or any other key is
   refused naming the key, and a daemon configured with `[subagents] isolation = "worktree"`
   refuses every launch (it never substitutes the shared workspace). The worker holds the
-  builtin tools only: no `task`, MCP server or peer tool. A profile may narrow the worker
+  builtin tools only: no `task`, MCP server, peer tool, shared-memory, plan, skill-activation or
+  question tool, and no reader of another task's spooled output. It carries the launching turn's
+  taint. **A worker has a command tool (`Bash`) only where the sandbox confines the commands a
+  child starts** (Landlock); under the no-op sandbox the model is offered none, so no command it
+  could start would outlive its owner. A profile that excludes the builtin tools cannot delegate.
+  A profile may narrow the worker
   further with `[tools.config.delegation] leaf_tools = ["Read", "Write", "Edit"]`: the worker
   then holds exactly those tools, advertised and enforced at dispatch, and a call outside the
   list is refused as an unavailable tool. The list only narrows, and a daemon whose
@@ -719,13 +724,25 @@ What starts a worker, and what does not:
   the daemon's session usage ledger, on the route that served it, and the configured
   `[subagents]` allowances (`child_token_limit`, `child_cost_limit_micros`, `child_time_limit_secs`),
   the live-worker caps and the delegation authority apply as in the terminal. An unpriced
-  attempt under a cost cap is refused before it is sent.
+  attempt under a cost cap is refused before it is sent. A configured daily spend cap
+  (`[budget] daily_limit_usd`) refuses every launch in words: a worker's spend cannot be
+  reserved against it, so budgeted delegation under a daily cap is not offered.
+- **The worker's answer is the writer's.** A turn in which a worker answered is private to the
+  attached writer as a whole: the answer may quote what the operator told the worker, and the
+  parent's continuation may reflect it. A read-only mirror, a peer or a share link is sent
+  neither live; the attach snapshot and paged history keep the rows in place with a neutral
+  line, and the marking is stored with the conversation, so it holds after a restart. Later
+  turns that quote it from memory are not covered.
 - **Stop.** Interrupting the turn or stopping the daemon cancels the worker and its pending
   cards, waits for it to settle and frees its slot before reporting the stop; nothing of it runs
-  afterwards.
+  afterwards. A stop closes delegation first. If the end of a worker or of the processes its
+  commands started cannot be proved, an interrupt says so as an error notice, is not a clean
+  stop and launches no further worker until the daemon restarts, and `daemon stop` exits with an
+  error instead of `Daemon stopped`.
 - **Restart.** A worker is never resumed. Its journaled node history, the conversation, the
   spool and the usage records stay as recorded; a worker that was still running is marked
-  cancelled, and the next attach reads `Interrupted by restart; not resumed` in the
+  cancelled (only the daemon's own workers are touched, once, after a note per worker is
+  saved), and the next attach reads `Interrupted by restart; not resumed` in the
   conversation. Its mailbox, approvals and model continuation are gone, and the old row refuses an
   instruction.
 
