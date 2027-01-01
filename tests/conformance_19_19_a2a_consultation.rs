@@ -172,6 +172,7 @@ fn build_runtime(
         64,
     );
     Arc::new(DaemonTurnRuntime {
+        daily: None,
         hooks: None,
         recipient_context: Arc::new(
             rustain::adapters::daemon::recipient_context::RecipientContextState::default(),

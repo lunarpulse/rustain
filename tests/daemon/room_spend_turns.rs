@@ -442,6 +442,7 @@ async fn rig(
     let approval = ApprovalRuntime::new(64, Arc::new(NoOpApprovalPersistence));
     let tool_scheduler = ToolScheduler::new(security.clone(), tools.clone(), approval.clone(), 64);
     let runtime = Arc::new(DaemonTurnRuntime {
+        daily: None,
         hooks: None,
         recipient_context: Arc::new(Default::default()),
         provider: router,

@@ -730,17 +730,25 @@ What starts a worker, and what does not:
   `[subagents]` allowances (`child_token_limit`, `child_cost_limit_micros`, `child_time_limit_secs`),
   the live-worker caps and the delegation authority apply as in the terminal. An unpriced
   attempt under a cost cap is refused before it is sent. A configured daily spend cap
-  (`[budget] daily_limit_usd`) is the same cap the daemon's own turns use: before each provider
-  attempt the worker holds its worst case (the prompt ceiling and the request's output maximum
-  at the route's highest applicable rate) against what the usage ledger already shows for today
-  plus every other attempt in flight, and an attempt that does not fit, or whose model has no
-  price, or when today's spend cannot be verified, is refused before it is sent. The hold is
-  given back only by the attempt's ledger row, so the day's ledger total plus all concurrent
-  holds never passes the cap. An attempt whose usage was never established (an interrupted turn,
-  a failed open, an abandoned stream) is written with its worst case as its counters, provenance
-  `unknown`, and keeps counting after a restart; a row that could not be written keeps its hold
-  until the daemon stops. A request in flight when the daemon is killed with `SIGKILL` has no row
-  yet, exactly as a parent turn in flight has none.
+  (`[budget] daily_limit_usd`) holds every provider request the daemon makes, its own turns'
+  (the first request and each continuation) and its workers', on one path: before the request is
+  sent it holds its worst case (the prompt ceiling and the request's output maximum at the
+  route's highest applicable rate) against what the usage ledger already shows for today plus
+  every other request in flight. A request that does not fit, whose model has no price (or only a
+  model-only tariff that several provider entries share), or when today's spend cannot be
+  verified, is refused before it is sent, with no ledger row. The hold is given back only by the
+  request's own ledger row, so the day's ledger total plus all concurrent holds never passes the
+  cap. A response counts as measured only when the provider's own terminal record arrived;
+  a request whose usage was not proved (an interrupted turn, a cut connection, an error after a
+  usage snapshot, a failed open) is written with its worst case as its counters, provenance
+  `unknown`, and keeps counting after a restart. Each hold is first made durable in
+  `usage-holds/` of the data directory, dated by the moment it was made; a hold whose row was
+  never written (a failed append, a daemon killed with the request in flight) is turned into
+  its one conservative row by the next daemon's first admission, on the day it was made. A
+  request that the operator revoked before it was sent gives everything back and writes no row.
+  A provider that adds framing above the estimate the hold uses (the one the per-worker
+  allowance uses too) can bill a little more than was held. A daemon without a cap holds nothing
+  and writes nothing.
 - **The worker's answer is the writer's.** A turn in which a worker answered is private to the
   attached writer as a whole: the answer may quote what the operator told the worker, and the
   parent's continuation may reflect it. A read-only mirror, a peer or a share link is sent

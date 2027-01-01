@@ -421,8 +421,11 @@ mod replay {
             std::thread::sleep(Duration::from_millis(100));
         }
         let before = run_processes(child.id(), root.path());
-        // The worker is running (its request is the one held) and the run has started no
-        // process of hq's own below hq's daemon: the worker holds no tool, so it starts none.
+        // The worker is running (its request is the one held) and hq's daemon has no process
+        // below it: the only process a worker's file tool starts is the sandbox's file helper,
+        // which lives as long as its daemon, so a look now would see it. The worker holds no
+        // tool. (The daemon test `a_worker_with_no_tools_is_offered_none_and_starts_no_process`
+        // records every process below the daemon over the worker's whole interval, with a control.)
         // srv is not asked: its own agent's file use may start the sandbox's file helper.
         let (hq_daemon, below_hq) = daemon_children(&before, "hq");
         assert!(

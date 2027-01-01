@@ -27,6 +27,7 @@ use crate::domain::services::tool_scheduler::{ToolExecutionBound, ToolScheduler,
 
 use super::ask_limits::{AskExecution, Interruption, deadline_elapsed, interruptible};
 use super::failover::{Next, TERMINAL_GRACE, TurnRoute, estimated_request_tokens};
+use crate::infrastructure::subagent::{DailyFunding, DailyGrant};
 
 /// Request-local material assembled for one replacement destination of a
 /// routed turn, from the same canonical turn but for ITS context window.
@@ -503,6 +504,23 @@ struct UnsettledReceipt {
     /// Counted from construction (before the provider call can be aborted) until
     /// the settlement ends: shutdown never sees zero while a receipt is owed.
     pending: Option<PendingReceipt>,
+    /// The operation's hold on the daily spend cap (Story 26.11), settled with its row.
+    daily: Option<DailyGrant>,
+}
+
+// The daemon's daily-cap funding for the turns it runs (Story 26.11). A daemon with a cap sets
+// it around every turn it spawns; every other caller (standalone, cron without a daemon,
+// tests) has none and is unchanged.
+tokio::task_local! {
+    pub static DAILY_FUNDING: Arc<DailyFunding>;
+}
+
+/// Write `entry` with the operation's worst case as its counters (its usage was not proved).
+fn conservative(entry: &mut UsageLedgerEntry, grant: &DailyGrant) {
+    entry.usage = TokenUsage {
+        parent_ctx: entry.usage.parent_ctx,
+        ..grant.worst_case_usage().clone()
+    };
 }
 
 impl UnsettledReceipt {
@@ -512,6 +530,7 @@ impl UnsettledReceipt {
             entry: Some(entry),
             armed: false,
             pending: Some(PendingReceipt::new()),
+            daily: None,
         }
     }
 
@@ -527,6 +546,7 @@ impl UnsettledReceipt {
 impl Drop for UnsettledReceipt {
     fn drop(&mut self) {
         let pending = self.pending.take();
+        let daily = self.daily.take();
         if !self.armed {
             return;
         }
@@ -538,11 +558,20 @@ impl Drop for UnsettledReceipt {
             return;
         };
         entry.timestamp_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(grant) = &daily {
+            // Abandoned: its usage is unknown, so the row carries the worst case.
+            conservative(&mut entry, grant);
+        }
         let ledger = Arc::clone(&self.ledger);
         let pending = pending.unwrap_or_else(PendingReceipt::new);
         drop(runtime.spawn(async move {
             let _pending = pending;
-            if let Err(e) = ledger.append(entry).await {
+            let append = ledger.append(entry);
+            let written = match daily {
+                Some(grant) => grant.settle(append).await,
+                None => append.await,
+            };
+            if let Err(e) = written {
                 tracing::error!("Usage ledger append failed for an abandoned call: {e}");
             }
         }));
@@ -1550,6 +1579,7 @@ async fn run_turn_body(
         );
         let mut call_messages = messages.clone();
         let call_options = options.clone();
+        let mut cap_refused = false;
         let provider_call = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
             plan.is_some() || limited || injection.is_some(),
             async {
@@ -1622,6 +1652,36 @@ async fn run_turn_body(
                 // Not applied (cancelled before dispatch): dropped here, reported unsent.
                 drop(injection.take());
                 admitted = true;
+                // A capped daemon holds this request's worst case before it is sent, and a
+                // request the cap refuses is never made: no row, no span, nothing sent.
+                if let Ok(funding) = DAILY_FUNDING.try_with(Arc::clone) {
+                    let mut proto = Box::new(
+                        unsettled
+                            .entry
+                            .clone()
+                            .expect("the receipt template is present until its settlement"),
+                    );
+                    proto.timestamp_ms = chrono::Utc::now().timestamp_millis();
+                    // Boxed: this future is awaited inside the turn's already large one.
+                    match Box::pin(
+                        funding.admit(
+                            proto,
+                            (estimated_request_tokens(&call_messages, &call_options) as u64)
+                                .saturating_mul(3),
+                            u64::from(call_options.max_tokens),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(grant) => unsettled.daily = grant,
+                        Err(stop) => {
+                            cap_refused = true;
+                            return Err(crate::domain::errors::ProviderError::RoomRefused(
+                                stop.words(),
+                            ));
+                        }
+                    }
+                }
                 unsettled.armed = true;
                 if let Some(work) = &work {
                     work.call_admitted(security.current_mode());
@@ -1934,15 +1994,17 @@ async fn run_turn_body(
                 &call,
                 Ok(Err(crate::domain::errors::ProviderError::ConnectFailed(_)))
             );
+        let daily = unsettled.daily.take();
         let mut ledger_entry = unsettled.take();
         let mut accounting = Ok(());
-        if !interrupted
-            || !limited
-            || plan.is_some()
-            || usage.is_some()
-            || ask_execution
-                .as_ref()
-                .is_some_and(AskExecution::money_configured)
+        if !cap_refused
+            && (!interrupted
+                || !limited
+                || plan.is_some()
+                || usage.is_some()
+                || ask_execution
+                    .as_ref()
+                    .is_some_and(AskExecution::money_configured))
         {
             ledger_entry.timestamp_ms = chrono::Utc::now().timestamp_millis();
             ledger_entry.usage = usage.unwrap_or(TokenUsage {
@@ -1953,11 +2015,19 @@ async fn run_turn_body(
                 cache_read_tokens: None,
                 reasoning_tokens: None,
             });
+            // Under the daily cap a snapshot is proof only when the response ended: cut off,
+            // cancelled or failed after one, the rest of it is unknown and stays charged.
+            let observed = observed && (daily.is_none() || !interrupted);
             ledger_entry.provenance = Some(if observed {
                 UsageProvenance::Observed
             } else {
                 UsageProvenance::Unknown
             });
+            if let Some(grant) = &daily
+                && !observed
+            {
+                conservative(&mut ledger_entry, grant);
+            }
             if let Some(execution) = &mut ask_execution {
                 accounting = execution.price_settled_call(&ledger_entry);
             }
@@ -1968,7 +2038,11 @@ async fn run_turn_body(
                 ledger_entry.clone()
             });
             let mut appended = true;
-            if let Err(e) = append_owned(&ledger, ledger_entry).await {
+            let written = match daily {
+                Some(grant) => grant.settle(append_owned(&ledger, ledger_entry)).await,
+                None => append_owned(&ledger, ledger_entry).await,
+            };
+            if let Err(e) = written {
                 if open_failed {
                     tracing::warn!("Usage ledger append failed on error path: {e}");
                 } else {

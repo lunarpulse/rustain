@@ -482,6 +482,13 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    /// The request was never sent: give everything back and charge nothing.
+    pub fn release(mut self) {
+        for node in std::mem::take(&mut self.chain) {
+            node.settle_here((self.tokens, self.cost), (0, 0), Settled::Released, false);
+        }
+    }
+
     /// Replace the reservation with what the operation measured (`Some`), or
     /// charge the whole reservation when its usage is not established (`None`).
     pub fn settle(&mut self, measured: Option<&TokenUsage>) {

@@ -1530,36 +1530,50 @@ async fn two_concurrent_workers_are_each_charged_once() {
 
 // ───────────────────────────── review 26.11 witnesses ─────────────────────────────
 
-/// The config of a daily-capped daemon whose model costs `$1` per output token (input is free):
-/// a worker's request reserves its `max_tokens` (4096) dollars, and a stub reply of `n` output
-/// tokens costs `n` dollars. Every figure below follows from those two.
-fn daily_config(cap_usd: u32) -> String {
+/// The config of a daily-capped daemon whose model costs `$0.001` per output token (input is
+/// free). The parent's request reserves its `max_tokens` (8192), a worker's its own (4096), and
+/// a stub reply of `n` output tokens costs `n` thousand micro-dollars. Every figure below follows
+/// from those three.
+fn daily_config(cap_micros: u64) -> String {
     format!(
-        "[budget]\ndaily_limit_usd = {cap_usd}.0\n\n[pricing.\"claude-sonnet-4-6\"]\n\
-         input_per_million = 0.0\noutput_per_million = 1000000.0\n"
+        "[budget]\ndaily_limit_usd = {:.6}\n\n[pricing.\"claude-sonnet-4-6\"]\n\
+         input_per_million = 0.0\noutput_per_million = 1000.0\n\
+         cache_creation_per_million = 0.0\ncache_read_per_million = 0.0\n",
+        cap_micros as f64 / 1_000_000.0
     )
 }
 
-/// What one worker request holds against the day, in dollars.
-const WORKER_HOLD_USD: u32 = 4096;
-/// What the parent's first (tool-use) reply cost: 20 output tokens.
-const PARENT_FIRST_USD: u32 = 20;
-/// A cap the parent's first reply plus exactly one worker hold fits under, and two do not.
-const ONE_WORKER_CAP_USD: u32 = PARENT_FIRST_USD + WORKER_HOLD_USD + 2000;
+/// What the parent's request holds against the day, in micro-dollars.
+const PARENT_HOLD: u64 = 8_192_000;
+/// A cap the parent's first request fits, a worker after it fits once (not twice), and the
+/// parent's continuation after the worker does not (`20_000 + 4_096_000 + 8_192_000 > cap`).
+const TIGHT_CAP: u64 = 8_200_000;
 
-/// Dollars of output the ledger's rows record (the test model costs `$1` per output token).
-fn ledger_output_usd(data: &Path) -> u64 {
+/// Micro-dollars of output the ledger's rows record (the test model: 1000 per output token).
+fn ledger_output_micros(data: &Path) -> u64 {
     usage_rows(data)
         .iter()
-        .map(|row| row["usage"]["tokensOut"].as_u64().unwrap_or(0))
+        .map(|row| row["usage"]["tokensOut"].as_u64().unwrap_or(0) * 1000)
         .sum()
 }
 
+/// The shared wait of a turn the cap ended: the writer was told why.
+async fn pump_until_cap_refusal(writer: &mut Wire) {
+    writer
+        .pump(
+            "the refusal of the request the cap does not allow",
+            |_| Some(ApprovalOutcome::Once),
+            |w| w.raw.contains("daily spend cap would be passed"),
+        )
+        .await;
+}
+
 /// AC5: a daily cap does not refuse the launch. The worker holds its worst case, runs, and its
-/// measured spend replaces the hold: the ledger shows one row per attempt, inside the cap.
+/// measured spend replaces the hold: the ledger shows one row per attempt, parent's included,
+/// inside the cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_daily_capped_daemon_runs_a_worker_that_fits_and_charges_it_once() {
-    let mut fx = Fx::start(&daily_config(ONE_WORKER_CAP_USD)).await;
+    let mut fx = Fx::start(&daily_config(20_000_000)).await;
     fx.stub.script(0, task_call(CHILD_PROMPT));
     fx.stub.script(1, Reply::text(CHILD_RESULT));
     fx.stub.script(2, Reply::text(PARENT_DONE));
@@ -1576,26 +1590,67 @@ async fn a_daily_capped_daemon_runs_a_worker_that_fits_and_charges_it_once() {
     assert_eq!(requests.len(), 3, "parent, worker, parent");
     assert!(is_worker_request(&requests[1]), "the worker ran");
     assert!(mentions(&requests[2], CHILD_RESULT), "{}", requests[2]);
-    assert_eq!(usage_rows(&fx.env.data_dir).len(), 3, "one row per attempt");
-    let spent = ledger_output_usd(&fx.env.data_dir);
-    assert!(
-        spent <= u64::from(ONE_WORKER_CAP_USD),
-        "spent {spent} over the cap"
-    );
-    assert_eq!(
-        spent, 30,
-        "measured: 20 + 5 + 5 output tokens, not the hold"
-    );
+    // A graceful stop waits for every receipt still being written.
     fx.stop().await;
+    assert_eq!(usage_rows(&fx.env.data_dir).len(), 3, "one row per attempt");
+    assert_eq!(
+        ledger_output_micros(&fx.env.data_dir),
+        30_000,
+        "measured: 20 + 5 + 5 output tokens, not the holds"
+    );
+    assert!(
+        std::fs::read_dir(fx.env.data_dir.join("usage-holds"))
+            .map_or(0, |dir| dir.flatten().count())
+            == 0,
+        "every settled attempt's durable hold is gone"
+    );
 }
 
-/// AC5: a worker whose request cannot fit in what the day has left is refused before it is sent,
-/// and the model is told why.
+/// AC5 / CAP-01: the parent's own requests are held against the same cap. The worker uses what
+/// the day has left; the parent's continuation, which would pass the cap together with the
+/// worker's measured spend, never reaches the endpoint, and the writer is told why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_worker_request_that_would_pass_the_daily_cap_is_refused_before_it_is_sent() {
-    let mut fx = Fx::start(&daily_config(WORKER_HOLD_USD - 1)).await;
+async fn a_capped_daemons_parent_continuation_never_passes_the_cap_after_its_worker_spent() {
+    let mut fx = Fx::start(&daily_config(TIGHT_CAP)).await;
     fx.stub.script(0, task_call(CHILD_PROMPT));
-    fx.stub.script(1, Reply::text(PARENT_DONE));
+    fx.stub.script(1, Reply::text(CHILD_RESULT));
+    fx.stub.script(2, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    pump_until_cap_refusal(&mut writer).await;
+    let requests = fx.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the parent's first request and the worker's; the continuation was never sent"
+    );
+    assert!(
+        is_worker_request(&requests[1]),
+        "the worker used the remainder"
+    );
+    fx.stop().await;
+    let spent = ledger_output_micros(&fx.env.data_dir);
+    assert_eq!(spent, 25_000, "20 + 5 output tokens, measured");
+    assert!(
+        spent + PARENT_HOLD > TIGHT_CAP,
+        "the refused hold would have passed the cap"
+    );
+    assert_eq!(
+        usage_rows(&fx.env.data_dir).len(),
+        2,
+        "no row for the request that was not sent"
+    );
+}
+
+/// AC5 / CAP-01: with no cap configured the same daemon holds nothing and writes no intent: the
+/// parent's own request is not gated (the control of the witnesses above).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncapped_daemon_holds_nothing_for_its_parent_or_its_worker() {
+    let mut fx = Fx::start("").await;
+
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    fx.stub.script(1, Reply::text(CHILD_RESULT));
+    fx.stub.script(2, Reply::text(PARENT_DONE));
     let mut writer = fx.writer().await;
     writer.say(PROMPT).await;
     writer
@@ -1605,44 +1660,34 @@ async fn a_worker_request_that_would_pass_the_daily_cap_is_refused_before_it_is_
             |w| w.completes >= 1,
         )
         .await;
-    let requests = fx.requests();
-    assert_eq!(requests.len(), 2, "parent, then parent: no worker request");
+    assert_eq!(fx.requests().len(), 3);
     assert!(
-        mentions(&requests[1], "daily spend cap would be passed"),
-        "{}",
-        requests[1]
+        !fx.env.data_dir.join("usage-holds").exists(),
+        "an uncapped daemon made a durable hold"
     );
-    assert_eq!(usage_rows(&fx.env.data_dir).len(), 2, "no row for it");
     fx.stop().await;
 }
 
-/// AC5: under a daily cap, spend that cannot be priced is never treated as free: with the
-/// parent's own turn unpriced the day's spend cannot be established, and the worker is refused
-/// before it is sent. (A worker route with no price of its own is refused the same way, and
-/// is witnessed by the funding unit tests.)
+/// AC5: under a daily cap a request whose model cannot be priced is never treated as free: it
+/// is refused before it is sent, and the writer is told why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_worker_that_cannot_be_priced_under_a_daily_cap_is_refused_before_it_is_sent() {
-    // A model the tariff table does not know: unknown is not zero.
+async fn a_capped_daemon_refuses_a_model_it_cannot_price_before_sending() {
     let mut fx =
         Fx::start("model = \"s2611-unpriced-model\"\n\n[budget]\ndaily_limit_usd = 100000.0\n")
             .await;
-    fx.stub.script(0, task_call(CHILD_PROMPT));
-    fx.stub.script(1, Reply::text(PARENT_DONE));
     let mut writer = fx.writer().await;
     writer.say(PROMPT).await;
     writer
         .pump(
-            "the turn",
+            "the refusal",
             |_| Some(ApprovalOutcome::Once),
-            |w| w.completes >= 1,
+            |w| w.raw.contains("the serving model has no price"),
         )
         .await;
-    let requests = fx.requests();
-    assert_eq!(requests.len(), 2, "no worker request");
-    assert!(
-        mentions(&requests[1], "daily spend cap is set and today"),
-        "{}",
-        requests[1]
+    assert_eq!(
+        fx.requests().len(),
+        0,
+        "a request that could not be priced was sent"
     );
     fx.stop().await;
 }
@@ -1653,7 +1698,7 @@ async fn a_worker_that_cannot_be_priced_under_a_daily_cap_is_refused_before_it_i
 /// plus the hold never passed the cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_concurrent_workers_cannot_spend_the_same_remainder_of_the_daily_cap() {
-    let mut fx = Fx::start(&daily_config(ONE_WORKER_CAP_USD)).await;
+    let mut fx = Fx::start(&daily_config(TIGHT_CAP)).await;
     let (a, b) = (
         json!({"description": "a", "prompt": "S2611-WORKER-A"}),
         json!({"description": "b", "prompt": "S2611-WORKER-B"}),
@@ -1668,12 +1713,14 @@ async fn two_concurrent_workers_cannot_spend_the_same_remainder_of_the_daily_cap
     let mut writer = fx.writer().await;
     writer.say(PROMPT).await;
     // The admitted worker's request is at the endpoint and held, so its hold stands while the
-    // other worker asks: the roster shows one worker still running and the other ended.
+    // other worker asks: the roster shows one worker still running and the other already ended
+    // (a worker still starting is neither, so it is not mistaken for the refused one).
     writer
         .pump(
             "one worker held and the other ended",
             |_| Some(ApprovalOutcome::Once),
             |w| {
+                use rustain::domain::models::NodeState;
                 w.rosters
                     .last()
                     .and_then(|v| v.rows.as_ref())
@@ -1681,9 +1728,15 @@ async fn two_concurrent_workers_cannot_spend_the_same_remainder_of_the_daily_cap
                         rows.len() == 2
                             && rows
                                 .iter()
-                                .filter(|r| r.status == rustain::domain::models::NodeState::Running)
+                                .filter(|r| r.status == NodeState::Running)
                                 .count()
                                 == 1
+                            && rows.iter().any(|r| {
+                                matches!(
+                                    r.status,
+                                    NodeState::Completed | NodeState::Failed | NodeState::Cancelled
+                                )
+                            })
                     })
             },
         )
@@ -1691,32 +1744,37 @@ async fn two_concurrent_workers_cannot_spend_the_same_remainder_of_the_daily_cap
     fx.stub.wait_for_requests(2, TURN).await;
     assert_eq!(fx.requests().len(), 2, "only one worker request exists");
     release.release();
-    writer
-        .pump(
-            "the turn",
-            |_| Some(ApprovalOutcome::Once),
-            |w| w.completes >= 1,
-        )
-        .await;
+    pump_until_cap_refusal(&mut writer).await;
     let requests = fx.requests();
-    assert_eq!(requests.len(), 3, "parent, one worker, parent");
-    assert!(mentions(&requests[2], CHILD_RESULT));
-    assert!(mentions(&requests[2], "daily spend cap would be passed"));
-    let spent = ledger_output_usd(&fx.env.data_dir);
-    assert!(
-        spent <= u64::from(ONE_WORKER_CAP_USD),
-        "spent {spent} over the cap"
+    let summary = |r: &Value| {
+        [
+            PROMPT,
+            "S2611-WORKER-A",
+            "S2611-WORKER-B",
+            CHILD_RESULT,
+            "daily spend cap",
+        ]
+        .map(|marker| mentions(r, marker) as u8)
+    };
+    assert_eq!(
+        requests.len(),
+        2,
+        "parent and one worker: the second worker and the continuation were refused: {:?}",
+        requests.iter().map(summary).collect::<Vec<_>>()
     );
     fx.stop().await;
+    assert!(ledger_output_micros(&fx.env.data_dir) <= TIGHT_CAP);
 }
 
-/// AC5: an attempt whose usage is never established (its turn was interrupted) keeps its
-/// reservation: the ledger carries its worst case, and a cold restart still counts it. A
-/// later launch that fits the day only if the attempt had cost nothing is refused, and the
-/// interrupted attempt is in the ledger once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_interrupted_attempt_keeps_its_reservation_across_a_restart() {
-    let mut fx = Fx::start(&daily_config(ONE_WORKER_CAP_USD)).await;
+/// A worker's request in flight at the endpoint and held there: no row exists for it yet. The
+/// caller ends it by interrupting the turn or killing the daemon.
+async fn start_held_worker(
+    fx: &mut Fx,
+) -> (
+    Wire,
+    rustain::adapters::daemon::protocol::TurnGeneration,
+    crate::common::daemon_proc::Release,
+) {
     fx.stub.script(0, task_call(CHILD_PROMPT));
     let (held, release) = Reply::text(CHILD_RESULT).held();
     fx.stub.script(1, held);
@@ -1731,6 +1789,29 @@ async fn an_interrupted_attempt_keeps_its_reservation_across_a_restart() {
         .await;
     fx.stub.wait_for_requests(2, TURN).await;
     let generation = writer.active_generation.expect("a live turn");
+    // Never released: the request is cut off with the process, or by the interrupt.
+    (writer, generation, release)
+}
+
+/// A later launch the day has no room for, because the attempt that never finished still counts.
+async fn assert_the_day_still_holds_the_lost_attempt(fx: &Fx, requests_before: usize) {
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    pump_until_cap_refusal(&mut writer).await;
+    assert_eq!(
+        fx.requests().len(),
+        requests_before,
+        "a request the day had no room for was sent"
+    );
+}
+
+/// AC5: an attempt whose usage is never established (its turn was interrupted) keeps its
+/// reservation: the ledger carries its worst case, and a cold restart still counts it. A later
+/// request that fits the day only if the attempt had cost nothing is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_attempt_keeps_its_reservation_across_a_restart() {
+    let mut fx = Fx::start(&daily_config(12_000_000)).await;
+    let (mut writer, generation, _held) = start_held_worker(&mut fx).await;
     write_frame(
         &mut writer.stream,
         &ClientFrame::InterruptTurn { generation },
@@ -1744,7 +1825,6 @@ async fn an_interrupted_attempt_keeps_its_reservation_across_a_restart() {
             |w| w.active_generation.is_none(),
         )
         .await;
-    release.release();
     drop(writer);
     fx.stop().await;
     let rows = usage_rows(&fx.env.data_dir);
@@ -1759,26 +1839,49 @@ async fn an_interrupted_attempt_keeps_its_reservation_across_a_restart() {
         Some(4096),
         "its usage was never established, so it is charged its worst case"
     );
-
-    // A cold start: the charge is in the ledger, so the remainder no longer fits a worker.
+    // A cold start: the charge is in the ledger, so the parent's own next request no longer
+    // fits (20_000 + 4_096_000 + 8_192_000 > 12_000_000); without it, it would (8_212_000).
     fx.daemon = Some(spawn_daemon_ready(&fx.env, PROFILE, START).await);
-    fx.stub.script(2, task_call(CHILD_PROMPT));
-    fx.stub.script(3, Reply::text(PARENT_DONE));
-    let mut writer = fx.writer().await;
-    writer.say(PROMPT).await;
-    writer
-        .pump(
-            "the turn after the restart",
-            |_| Some(ApprovalOutcome::Once),
-            |w| w.completes >= 1,
-        )
-        .await;
-    let requests = fx.requests();
-    assert_eq!(requests.len(), 4, "no worker request after the restart");
+    fx.stub.script(2, Reply::text(PARENT_DONE));
+    assert_the_day_still_holds_the_lost_attempt(&fx, 2).await;
+    fx.stop().await;
+}
+
+/// CAP-04: the hold is durable before the request is sent. A daemon killed with the request in
+/// flight leaves no row, but the next daemon reconciles the hold into one conservative row
+/// (once, for the day the hold was made on), and the day still counts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_in_flight_when_the_daemon_is_killed_is_still_counted_after_the_restart() {
+    let mut fx = Fx::start(&daily_config(12_000_000)).await;
+    let (writer, _, _held) = start_held_worker(&mut fx).await;
     assert!(
-        mentions(&requests[3], "daily spend cap would be passed"),
-        "{}",
-        requests[3]
+        usage_rows(&fx.env.data_dir)
+            .iter()
+            .all(|r| r["child"].is_null()),
+        "the worker's row does not exist yet"
+    );
+    let holds = std::fs::read_dir(fx.env.data_dir.join("usage-holds"))
+        .expect("the worker's hold is durable while its request is in flight")
+        .flatten()
+        .count();
+    assert_eq!(holds, 1);
+    drop(writer);
+    let mut dead = fx.daemon.take().expect("daemon");
+    dead.proc.child.kill().expect("kill the daemon");
+    dead.proc.wait_exit(EXIT).await;
+    fx.daemon = Some(spawn_daemon_ready(&fx.env, PROFILE, START).await);
+    fx.stub.script(2, Reply::text(PARENT_DONE));
+    assert_the_day_still_holds_the_lost_attempt(&fx, 2).await;
+    let rows = usage_rows(&fx.env.data_dir);
+    let worker_rows: Vec<&Value> = rows.iter().filter(|r| !r["child"].is_null()).collect();
+    assert_eq!(worker_rows.len(), 1, "reconciled once");
+    assert_eq!(worker_rows[0]["usage"]["tokensOut"].as_u64(), Some(4096));
+    assert_eq!(worker_rows[0]["provenance"].as_str(), Some("unknown"));
+    assert_eq!(
+        std::fs::read_dir(fx.env.data_dir.join("usage-holds"))
+            .map_or(0, |dir| dir.flatten().count()),
+        0,
+        "the reconciled hold is gone"
     );
     fx.stop().await;
 }
@@ -1964,49 +2067,46 @@ async fn a_profile_that_narrows_the_worker_holds_it_to_the_file_tools_at_dispatc
     }
 }
 
-/// Every process below `root`, whatever its depth.
-fn descendants(root: u32) -> std::collections::BTreeSet<u32> {
-    let mut parents = Vec::new();
-    for entry in std::fs::read_dir("/proc").expect("proc").flatten() {
-        let Some(id) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
+/// Every process below `root` at this moment (children of any of its threads, and theirs), read
+/// from the kernel's own child lists: cheap enough to poll every millisecond.
+fn below(root: u32) -> std::collections::BTreeSet<u32> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut pending = vec![root];
+    while let Some(pid) = pending.pop() {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
             continue;
         };
-        if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat"))
-            && let Some(ppid) = stat
-                .rsplit_once(')')
-                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
-                .and_then(|p| p.parse::<u32>().ok())
-        {
-            parents.push((id, ppid));
-        }
-    }
-    let mut found = std::collections::BTreeSet::from([root]);
-    loop {
-        let before = found.len();
-        for (id, ppid) in &parents {
-            if found.contains(ppid) {
-                found.insert(*id);
+        for task in tasks.flatten() {
+            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
+                continue;
+            };
+            for child in children
+                .split_whitespace()
+                .filter_map(|c| c.parse::<u32>().ok())
+            {
+                if found.insert(child) {
+                    pending.push(child);
+                }
             }
         }
-        if found.len() == before {
-            return found;
-        }
     }
+    found
 }
 
-/// AC9: a worker whose profile gives it no tool (`leaf_tools = "none"`, what `rustain try`
-/// writes for hq) is offered none, refuses a file tool the model asks for at dispatch, writes
-/// nothing, and starts no process: the daemon's process tree is the same before the launch was
-/// allowed and while the worker is mid-run, after it has asked for the file tool.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_worker_with_no_tools_is_offered_none_and_starts_no_process() {
+/// Drive one delegation whose worker asks for a file tool, and record every process that
+/// appears below the daemon between the moment the launch was allowed and the worker's second
+/// request (held, so the worker is mid-run after its file call): a poller reads the daemon's
+/// child lists every millisecond for the whole interval, so a short-lived child is seen too (the
+/// sandbox's file helper lives as long as the daemon, so it is seen at the end in any case).
+/// `narrowing` is the profile's `delegation` config. Returns the processes seen that were not
+/// there before, whether the file was written, and the tools the worker was offered.
+async fn worker_file_call_spawns(
+    narrowing: &str,
+    approve_writes: bool,
+) -> (Vec<String>, bool, Vec<String>) {
     let profile = profile_toml(PROFILE, "coding", None).replace(
         "adapter = \"composite\"",
-        "adapter = \"composite\"\nconfig = { delegation = { leaf_tools = \"none\" } }",
+        &format!("adapter = \"composite\"\nconfig = {{ delegation = {{ {narrowing} }} }}"),
     );
     let mut fx = Fx::start_profile("", &profile).await;
     let daemon_pid = fx.daemon.as_ref().expect("daemon").proc.child.id();
@@ -2025,7 +2125,27 @@ async fn a_worker_with_no_tools_is_offered_none_and_starts_no_process() {
             |w| w.cards.iter().any(|c| c.complete),
         )
         .await;
-    let before = descendants(daemon_pid);
+    let before = below(daemon_pid);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poller = tokio::spawn({
+        let stop = stop.clone();
+        let before = before.clone();
+        async move {
+            let mut seen = std::collections::BTreeMap::new();
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                for id in below(daemon_pid).difference(&before) {
+                    seen.entry(*id).or_insert_with(|| {
+                        String::from_utf8_lossy(
+                            &std::fs::read(format!("/proc/{id}/cmdline")).unwrap_or_default(),
+                        )
+                        .replace('\0', " ")
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            seen
+        }
+    });
     let card = writer
         .cards
         .iter()
@@ -2034,22 +2154,33 @@ async fn a_worker_with_no_tools_is_offered_none_and_starts_no_process() {
         .id
         .clone();
     writer.decide(&card, ApprovalOutcome::Once).await;
-    // The worker has made its file-tool request and asked again: it is mid-run, held.
+    if approve_writes {
+        // The worker's own write card (two cards in all), answered once.
+        writer
+            .pump(
+                "the worker's write card",
+                |_| Some(ApprovalOutcome::Once),
+                |w| w.cards.iter().filter(|c| c.complete).count() >= 2,
+            )
+            .await;
+    }
     fx.stub.wait_for_requests(3, TURN).await;
-    let during = descendants(daemon_pid);
-    assert_eq!(during, before, "the worker started a process");
+    // The last look, with the worker mid-run.
+    let last: Vec<u32> = below(daemon_pid).difference(&before).copied().collect();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut seen = poller.await.expect("poller");
+    for id in last {
+        seen.entry(id).or_insert_with(|| {
+            String::from_utf8_lossy(
+                &std::fs::read(format!("/proc/{id}/cmdline")).unwrap_or_default(),
+            )
+            .replace('\0', " ")
+        });
+    }
     let requests = fx.requests();
-    assert!(
-        tool_names(&requests[1]).is_empty(),
-        "the worker was offered tools: {:?}",
-        tool_names(&requests[1])
-    );
-    assert!(
-        mentions(&requests[2], "\"is_error\":true"),
-        "the file tool was not refused: {}",
-        requests[2]
-    );
-    assert!(!target.exists(), "a worker with no tools wrote a file");
+    let mut offered = tool_names(&requests[1]);
+    offered.sort();
+    let written = target.exists();
     release.release();
     writer
         .pump(
@@ -2058,8 +2189,51 @@ async fn a_worker_with_no_tools_is_offered_none_and_starts_no_process() {
             |w| w.completes >= 1,
         )
         .await;
-    assert!(!target.exists());
     fx.stop().await;
+    (
+        seen.into_iter()
+            .map(|(id, cmd)| format!("{id}: {cmd}"))
+            .collect(),
+        written,
+        offered,
+    )
+}
+
+/// AC9: a worker whose profile gives it no tool (`leaf_tools = "none"`, what `rustain try`
+/// writes for hq) is offered none, refuses a file tool the model asks for at dispatch, writes
+/// nothing, and starts no process. Every process that appears below the daemon is recorded
+/// across the whole interval by a poller of its child lists (not two snapshots), so a
+/// short-lived child is seen too. The control is the same flow with the file tools granted: it
+/// must be seen to start the sandbox's helper (where the host enforces the workspace at all).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_with_no_tools_is_offered_none_and_starts_no_process() {
+    let (started, written, offered) = worker_file_call_spawns("leaf_tools = \"none\"", false).await;
+    assert!(
+        offered.is_empty(),
+        "the worker was offered tools: {offered:?}"
+    );
+    assert!(!written, "a worker with no tools wrote a file");
+    assert!(
+        started.is_empty(),
+        "the worker started a process: {started:?}"
+    );
+    if rustain::adapters::sandbox::landlock::require_landlock(
+        "a_worker_with_no_tools_is_offered_none_and_starts_no_process",
+        rustain::adapters::sandbox::landlock::MIN_ABI,
+    ) {
+        let (started, written, offered) =
+            worker_file_call_spawns("leaf_tools = [\"Read\", \"Write\", \"Edit\"]", true).await;
+        assert_eq!(
+            offered,
+            ["Edit", "Read", "Write"].map(String::from),
+            "control tools"
+        );
+        assert!(written, "control: the granted file tool did not run");
+        assert!(
+            !started.is_empty(),
+            "control: the file tool started no helper, so the record sees nothing"
+        );
+    }
 }
 
 /// A profile that turns delegation off offers no `task`, and a model that calls one anyway

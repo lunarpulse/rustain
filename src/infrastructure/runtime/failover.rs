@@ -529,15 +529,15 @@ impl ChildRouting {
             };
             // The host's daily spend cap holds the same worst case until this attempt's row is
             // in the ledger (Story 26.11). A request it refuses reserves nothing on the child.
+            let ordinal = self.operations.saturating_add(1);
             let daily_grant = match self.budget.as_ref().and_then(|budget| budget.daily()) {
-                Some(daily) => match daily
-                    .admit(
-                        &planned.provider.provider_id(),
-                        &options.model,
-                        (estimated_request_tokens(messages, options) as u64).saturating_mul(3),
-                        u64::from(options.max_tokens),
-                    )
-                    .await
+                // Boxed: this future is awaited deep inside the child's already large one.
+                Some(daily) => match Box::pin(daily.admit(
+                    Box::new(self.proto_entry(planned, &options.model, ordinal)),
+                    (estimated_request_tokens(messages, options) as u64).saturating_mul(3),
+                    u64::from(options.max_tokens),
+                ))
+                .await
                 {
                     Ok(grant) => grant,
                     Err(stop) => {
@@ -573,29 +573,35 @@ impl ChildRouting {
                 },
                 None => None,
             };
-            if let Some(text) = switch_notice.take() {
-                self.notify(events, NoticeLevel::Advisory, text);
-            }
-            self.operations = self.operations.saturating_add(1);
-            let mut receipt = self.receipt(planned, &options.model);
-            receipt.reservation = reservation;
-            receipt.room = room_grant;
-            receipt.daily = daily_grant;
+            // The last decision before the request goes anywhere: revoked, it is not an
+            // admitted operation. Nothing was sent, so every account gives its share back and
+            // no receipt is made or counted.
             #[cfg(feature = "local-engage")]
             if let Some(gate) = &self.dispatch_gate
                 && !gate()
             {
-                // Revoked before the first call: the admitted attempt settles unused.
-                if let Some(grant) = receipt.daily.take() {
+                if let Some(grant) = room_grant {
                     grant.release();
                 }
-                receipt.fail_open();
-                receipt.settle().await?;
+                if let Some(grant) = daily_grant {
+                    grant.release();
+                }
+                if let Some(reservation) = reservation {
+                    reservation.release();
+                }
                 return Err(self.stop(
                     events,
                     &StopCause::Refused("the operator instruction was revoked before dispatch"),
                 ));
             }
+            if let Some(text) = switch_notice.take() {
+                self.notify(events, NoticeLevel::Advisory, text);
+            }
+            self.operations = ordinal;
+            let mut receipt = self.receipt(planned, &options.model);
+            receipt.reservation = reservation;
+            receipt.room = room_grant;
+            receipt.daily = daily_grant;
             match planned
                 .provider
                 .stream_completion(messages.to_vec(), options.clone())
@@ -654,6 +660,19 @@ impl ChildRouting {
         });
     }
 
+    /// The row an attempt of this child would write, before it has any usage: the shape the
+    /// daily cap makes its durable hold from.
+    fn proto_entry(&self, planned: &PlannedTarget, model: &str, ordinal: u32) -> UsageLedgerEntry {
+        let mut receipt = self.receipt(planned, model);
+        receipt.ledger = None;
+        receipt.span = None;
+        receipt.child = self.child.as_ref().map(|child_id| ChildAttribution {
+            child_id: child_id.clone(),
+            operation: ordinal,
+        });
+        receipt.entry()
+    }
+
     fn receipt(&self, planned: &PlannedTarget, model: &str) -> AttemptReceipt {
         AttemptReceipt {
             ledger: self.ledger.clone(),
@@ -665,6 +684,7 @@ impl ChildRouting {
             usage: None,
             prior: None,
             unproved: false,
+            terminal: false,
             pending: self.pending.clone(),
             reservation: None,
             room: None,
@@ -782,6 +802,9 @@ pub struct AttemptReceipt {
     prior: Option<UsageInfo>,
     /// An abandoned internal retry spent usage this receipt cannot attribute.
     unproved: bool,
+    /// The provider's own terminal record arrived and no error voided it. A cumulative usage
+    /// snapshot before that is not the operation's final usage: only this makes counters proof.
+    terminal: bool,
     pending: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>>,
     /// Story 23.7: the operation's reserved worst case; settled with the row.
     reservation: Option<Reservation>,
@@ -827,16 +850,28 @@ impl AttemptReceipt {
             StreamChunk::TurnComplete {
                 stop_reason,
                 explicit_terminal,
-            } => self.freeze_span(
+            } => {
                 if stop_reason.clone().when_explicit(*explicit_terminal)
-                    == crate::domain::models::StopReason::Cancelled
+                    != crate::domain::models::StopReason::Cancelled
                 {
-                    OperationOutcome::Cancelled
-                } else {
-                    OperationOutcome::Ok
-                },
-            ),
-            StreamChunk::Error { .. } => self.freeze_span(OperationOutcome::ProviderError),
+                    self.terminal = true;
+                }
+                self.freeze_span(
+                    if stop_reason.clone().when_explicit(*explicit_terminal)
+                        == crate::domain::models::StopReason::Cancelled
+                    {
+                        OperationOutcome::Cancelled
+                    } else {
+                        OperationOutcome::Ok
+                    },
+                );
+            }
+            StreamChunk::Error { .. } => {
+                // An error after a terminal voids it: the tail of the response is unknown.
+                self.terminal = false;
+                self.unproved = true;
+                self.freeze_span(OperationOutcome::ProviderError);
+            }
             _ => {}
         }
         match chunk {
@@ -869,6 +904,7 @@ impl AttemptReceipt {
 
     fn entry(&self) -> UsageLedgerEntry {
         let observed = !self.unproved
+            && self.terminal
             && self
                 .usage
                 .as_ref()
@@ -2145,6 +2181,7 @@ mod turn_tests {
             usage: None,
             prior: None,
             unproved: false,
+            terminal: false,
             pending: Arc::default(),
             reservation: None,
             room: None,
@@ -2703,5 +2740,192 @@ mod turn_tests {
         assert!(text.contains("not sent"), "{text}");
         assert_eq!(script.count(), 0, "nothing reached the provider");
         assert_eq!(spend.remaining().1, Some(700), "and nothing was charged");
+    }
+
+    /// Keeps every row whole.
+    #[derive(Default)]
+    struct Kept(parking_lot::Mutex<Vec<UsageLedgerEntry>>);
+
+    #[async_trait]
+    impl UsageLedgerPort for Kept {
+        async fn append(&self, entry: UsageLedgerEntry) -> Result<(), StorageError> {
+            self.0.lock().push(entry);
+            Ok(())
+        }
+        async fn read_session(&self, _: &str) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            Ok(self.0.lock().clone())
+        }
+        async fn read_since(
+            &self,
+            _: i64,
+            _: LedgerReadMode,
+        ) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            Ok(self.0.lock().clone())
+        }
+    }
+
+    /// A capped child on one priced route: `$100` per million output tokens, a daily cap of
+    /// `$1`, and the ledger both the funding and the receipts use.
+    fn capped_child(
+        script: Arc<Script>,
+    ) -> (
+        ChildRouting,
+        Arc<Kept>,
+        Arc<crate::infrastructure::subagent::DailyFunding>,
+        Arc<ChildSpend>,
+    ) {
+        use crate::infrastructure::subagent::{ChildBudgetPolicy, DailyFunding};
+        let ledger = Arc::new(Kept::default());
+        let mut config = crate::domain::models::AppConfig::default();
+        config.pricing = std::collections::HashMap::from([("a/m".to_string(), priced(100.0))]);
+        config.budget.daily_limit_usd = Some(1.0);
+        let funding = DailyFunding::new(
+            Arc::new(arc_swap::ArcSwap::from_pointee(config.clone())),
+            ledger.clone(),
+            None,
+        );
+        let policy = ChildBudgetPolicy::measure_only(config.pricing.clone())
+            .with_daily(Some(funding.clone()));
+        let spend = ChildSpend::new(&policy, None);
+        let routing = ChildRouting::new(
+            vec![PlannedTarget {
+                target: ModelTarget::new("a", "m"),
+                provider: script,
+                context_window: Some(100_000),
+            }],
+            &ChildRoute {
+                role: "r".into(),
+                session_id: "sess".into(),
+                targets: Vec::new(),
+            },
+            Some(ledger.clone()),
+            ModelTier::CheapAgentic,
+            0,
+            true,
+        )
+        .with_child("kid", Some(spend.clone()));
+        (routing, ledger, funding, spend)
+    }
+
+    fn small_options() -> CompletionOptions {
+        CompletionOptions {
+            reasoning: Default::default(),
+            session_id: None,
+            model: "m".into(),
+            max_tokens: 10,
+            system_prompt: String::new(),
+            temperature: None,
+            tools: Vec::new(),
+        }
+    }
+
+    /// Only the provider's own terminal record makes counters proof. A cumulative snapshot
+    /// followed by an interruption, a cut connection or an error is not the response's final
+    /// usage: it keeps the worst case and the cap cannot be reused for the rest.
+    #[tokio::test]
+    async fn a_usage_snapshot_without_the_terminal_record_keeps_the_worst_case() {
+        let snapshot = StreamChunk::AccountingUsage {
+            usage: UsageInfo {
+                input_tokens: 0,
+                output_tokens: 4,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+                reasoning_tokens: None,
+                counters_observed: true,
+            },
+        };
+        let terminal = StreamChunk::TurnComplete {
+            stop_reason: StopReason::EndTurn,
+            explicit_terminal: true,
+        };
+        let cancelled = StreamChunk::TurnComplete {
+            stop_reason: StopReason::Cancelled,
+            explicit_terminal: false,
+        };
+        let failed = StreamChunk::Error {
+            content: "cut".into(),
+        };
+        let cases = [
+            (vec![snapshot.clone()], true, UsageProvenance::Unknown),
+            (
+                vec![snapshot.clone(), cancelled],
+                true,
+                UsageProvenance::Unknown,
+            ),
+            (
+                vec![snapshot.clone(), terminal.clone(), failed],
+                false,
+                UsageProvenance::Unknown,
+            ),
+            (vec![snapshot, terminal], false, UsageProvenance::Observed),
+        ];
+        for (chunks, interrupt, expected) in cases {
+            let script = Script::new("a", vec![answer()]);
+            let (mut routing, ledger, funding, _) = capped_child(script);
+            let (events, _rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
+            let mut options = small_options();
+            let (_stream, mut receipt) = routing
+                .open(&[], &mut options, &events, &CancellationToken::new())
+                .await
+                .expect("admitted");
+            assert!(
+                funding.held_micros() > 0,
+                "the request holds its worst case"
+            );
+            for chunk in &chunks {
+                receipt.observe(chunk);
+            }
+            if interrupt {
+                receipt.interrupted();
+            }
+            receipt.settle().await.unwrap();
+            let rows = ledger.0.lock().clone();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].provenance, Some(expected), "{chunks:?}");
+            let output = rows[0].usage.tokens_out;
+            if expected == UsageProvenance::Unknown {
+                assert_eq!(output, 10, "the worst case (max_tokens), not the snapshot");
+            } else {
+                assert_eq!(output, 4, "a proved response is charged what it measured");
+            }
+            assert_eq!(funding.held_micros(), 0, "the row replaced the hold");
+        }
+    }
+
+    /// A request revoked after it was admitted everywhere and before it was sent is not an
+    /// operation: every account gives its share back, nothing is written, nothing is counted.
+    #[cfg(feature = "local-engage")]
+    #[tokio::test]
+    async fn a_revoked_unsent_request_releases_everything_and_writes_no_row() {
+        let script = Script::new("a", vec![answer()]);
+        let (mut routing, ledger, funding, spend) = capped_child(script.clone());
+        routing.dispatch_gate = Some(Arc::new(|| false));
+        let (events, _rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
+        let mut options = small_options();
+        let Err(text) = routing
+            .open(&[], &mut options, &events, &CancellationToken::new())
+            .await
+        else {
+            panic!("a revoked request must not open");
+        };
+        assert!(text.contains("revoked"), "{text}");
+        routing.join_receipts().await.unwrap();
+        assert_eq!(script.count(), 0, "nothing was sent");
+        assert!(
+            ledger.0.lock().is_empty(),
+            "a row was written for an unsent request"
+        );
+        assert_eq!(funding.held_micros(), 0);
+        let snapshot = spend.snapshot();
+        assert_eq!(
+            (
+                snapshot.reserved_tokens,
+                snapshot.used_tokens,
+                snapshot.unmeasured_operations
+            ),
+            (0, 0, 0),
+            "the child's own account gave everything back"
+        );
+        assert_eq!(routing.operations, 0, "an unsent request is not counted");
     }
 }

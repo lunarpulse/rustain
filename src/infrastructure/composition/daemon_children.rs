@@ -173,6 +173,8 @@ pub struct InstallParts<'a> {
     pub event_capacity: usize,
     pub sandbox_policy: Arc<tokio::sync::RwLock<SandboxPolicy>>,
     pub ledger: Arc<dyn UsageLedgerPort>,
+    /// The daemon's daily-cap reservations, shared with its own turns.
+    pub daily: Arc<crate::infrastructure::subagent::DailyFunding>,
     pub config: Arc<arc_swap::ArcSwap<AppConfig>>,
     /// The sandbox confines the commands a child starts; without it the worker has no command
     /// tool.
@@ -287,11 +289,7 @@ impl DaemonDelegation {
         // either way: it is routed through its own pinned target, so each admitted provider
         // attempt writes its own receipt to the session ledger.
         // Every attempt is also held against the daily spend cap, when one is set.
-        let daily = crate::infrastructure::subagent::DailyFunding::new(
-            parts.config.clone(),
-            parts.ledger.clone(),
-        );
-        let (runner, _) = with_configured_limits(runner, &config, true, Some(daily));
+        let (runner, _) = with_configured_limits(runner, &config, true, Some(parts.daily.clone()));
         let runner: Arc<dyn crate::domain::ports::SubagentRunner> = Arc::new(runner);
         let commands_confined = parts.commands_confined;
         let provider = foreground_provider(

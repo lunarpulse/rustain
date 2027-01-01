@@ -181,6 +181,7 @@ fn build_runtime(
             workspace.to_path_buf(),
         )),
         usage_ledger: Arc::new(NoOpUsageLedger),
+        daily: None,
         telemetry: rustain::infrastructure::telemetry::ActiveRatioWindow::new_in_memory(),
         plan_injector: Arc::new(
             rustain::domain::services::plan_mode_injector::DefaultPlanInjector::new(),
