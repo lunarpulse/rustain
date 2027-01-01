@@ -64,7 +64,7 @@ use super::binding::{bound_room, check_session, scan};
 use super::fold::{EntryStatus, InviteState, MemberState, Phase, VerifiedSet, VoidReason, fold};
 use super::invites::{
     BookError, Deadline, InviteBook, InviteRefusal, InviteVoid, Lapse, MAX_SENT, ReceivedState,
-    SentState, StoredAnswer, StoredReceived, StoredRoster, StoredSent, StoredTerms,
+    SentState, StoredAnswer, StoredReceived, StoredRoster, StoredSent, StoredTerms, VoidHand,
 };
 use super::link::{Backoff, RoomLink, SendError};
 use super::local::{RoomHost, RoomRefusal};
@@ -75,6 +75,7 @@ use super::object::{
 };
 use super::profile::{Kind, MAX_ROOM_BYTES, MAX_ROOM_ENTRIES, Profile};
 use super::store::{Draft, RoomStore, StoreError};
+use super::sync::push_pages;
 use super::wire::{
     self, Answer, ChangedTerms, DeclineReason, Invite, JoinOutcome, JoinRefusal, LinkRefusal,
     MAX_PAGE_BYTES, MAX_PAGE_OBJECTS, ObjectBytes, RoomOp, RoomReply, RoomRequest, RosterLine,
@@ -132,6 +133,9 @@ enum Job {
     /// Tell the inviter this host does not enter the room its late join opened: the signed
     /// `leave`.
     Leave(EntryHash),
+    /// Hand the invitee of a join this host wrote, and the record voided, the entry that
+    /// voided it and what it rests on.
+    Hand(EntryHash),
 }
 
 /// How one attempt at a [`Job`] ended.
@@ -443,6 +447,52 @@ fn past<'a>(store: &'a RoomStore, target: &EntryHash) -> Vec<&'a VerifiedEntry> 
     }
     found.sort_by_key(|entry| (entry.entry().seq, entry.hash()));
     found
+}
+
+/// The entry the record voids `join` by, when the fold names one: what the invitee's own copy,
+/// which holds the join's past and nothing after it, cannot see.
+fn invalidator(store: &RoomStore, join: &EntryHash) -> Option<EntryHash> {
+    match store.projected().status(join)? {
+        EntryStatus::Void(found) => found.by,
+        EntryStatus::Valid => None,
+    }
+}
+
+/// The invite of a join `local` wrote for `invitee` that the record voids by a named entry, if
+/// there is one: what routes the hand-over to an invitee that is no member.
+pub(super) fn voided_invite_for(
+    store: &RoomStore,
+    local: &PeerId,
+    invitee: &PeerId,
+) -> Option<EntryHash> {
+    store
+        .set()
+        .iter()
+        .filter(|entry| entry.entry().kind == Kind::Join && entry.entry().author == *local)
+        .find_map(|entry| {
+            let body = JoinBody::from_verified(&entry.entry().body).ok()?;
+            (body.acceptance.joiner == *invitee && invalidator(store, &entry.hash()).is_some())
+                .then_some(body.acceptance.invite)
+        })
+}
+
+/// What the invitee of the voided join `join` lacks to void it too: the invalidator after
+/// everything it rests on that the join's own proof did not carry, in pushes of one page each.
+/// `None` while the record does not void the join by a named entry.
+fn void_pushes(store: &RoomStore, join: &EntryHash) -> Option<Vec<Vec<ObjectBytes>>> {
+    let by = invalidator(store, join)?;
+    let ending = store.set().get(&by)?;
+    let known: HashSet<EntryHash> = past(store, join)
+        .iter()
+        .map(|held| held.hash())
+        .chain(std::iter::once(*join))
+        .collect();
+    if known.contains(&by) {
+        return Some(Vec::new());
+    }
+    Some(push_pages(store, ending, |entry| {
+        known.contains(&entry.hash())
+    }))
 }
 
 /// What confirms the join entry `join` of this copy, in the order its pages go: the whole
@@ -854,6 +904,7 @@ impl RoomJoin {
                     at_ms: None,
                     terms: Some(issued_on),
                     changed: ChangedTerms::default(),
+                    hand: VoidHand::default(),
                 })
                 .map(|()| ((), true))
             })
@@ -2208,6 +2259,7 @@ impl RoomJoin {
             Job::Void(hash) => self.deliver_void(&hash).await,
             Job::Answer(hash) => self.deliver_answer(&hash).await,
             Job::Leave(hash) => self.deliver_leave(&hash).await,
+            Job::Hand(hash) => self.deliver_hand(&hash).await,
         };
         self.finish(job, outcome);
         Some(outcome)
@@ -2391,6 +2443,120 @@ impl RoomJoin {
         }
     }
 
+    /// Push the invitee of a join the record voided the entry that voided it and what it rests
+    /// on, the way a removal is handed to the member it removes. Taken, or refused because the
+    /// invitee no longer counts this host in (its own copy folded itself out), ends the duty;
+    /// anything else is tried again on the backoff.
+    async fn deliver_hand(self: &Arc<Self>, hash: &EntryHash) -> Attempt {
+        let hash = *hash;
+        let prepared = self
+            .blocking(move |this| {
+                let sent = this.book.sent_one(&hash).ok().flatten()?;
+                let SentState::Joined { join } = sent.state else {
+                    return Some(None);
+                };
+                if sent.hand != VoidHand::Owed {
+                    return Some(None);
+                }
+                // A pairing that was revoked reaches nobody: nothing more is owed.
+                if this.pairings.paired(&sent.to).is_none() {
+                    return Some(Some((sent, Vec::new())));
+                }
+                let pushes = this
+                    .host
+                    .read_room(&sent.room, |store| void_pushes(store, &join))
+                    .ok()?;
+                match pushes {
+                    Some(pushes) => Some(Some((sent, pushes))),
+                    // The record stopped voiding it: nothing is owed unless it does again.
+                    None => {
+                        this.book
+                            .change_sent(&hash, |held| held.hand = VoidHand::Unseen)
+                            .ok()?;
+                        Some(None)
+                    }
+                }
+            })
+            .await
+            .flatten();
+        let (sent, pushes) = match prepared {
+            None => return Attempt::Failed,
+            Some(None) => return Attempt::Done,
+            Some(Some(found)) => found,
+        };
+        for entries in pushes {
+            let request = RoomRequest {
+                version: sent.version,
+                room: sent.room,
+                to: sent.to.clone(),
+                op: RoomOp::Push { entries },
+            };
+            let route = match self.link.route_handover(&request).await {
+                Ok(route) => route,
+                Err(_) => return Attempt::Failed,
+            };
+            match self.link.send_handover(&route, request).await {
+                Ok(RoomReply::Accepted) => {}
+                // The invitee's copy no longer counts this host a member: it folded itself out
+                // of the room already, or never took the join.
+                Ok(RoomReply::Refused(LinkRefusal::NotMember)) => break,
+                _ => return Attempt::Failed,
+            }
+        }
+        let taken = self
+            .blocking(move |this| {
+                this.book
+                    .change_sent(&hash, |held| held.hand = VoidHand::Taken)
+                    .is_ok()
+            })
+            .await;
+        self.host.invites_changed();
+        if taken == Some(true) {
+            Attempt::Done
+        } else {
+            Attempt::Failed
+        }
+    }
+
+    /// Whether the record voids the join of a card this host holds as `Joined`: the refusal
+    /// that names why, for a join the invitee's own copy now finds void.
+    fn voided_join_of(&self, held: &StoredReceived) -> Option<InviteRefusal> {
+        let me = self.me();
+        self.host
+            .read_room(&held.room, |store| {
+                let projection = store.projected();
+                // The common case: the invite's join stands.
+                let invite = projection
+                    .invites()
+                    .iter()
+                    .find(|invite| invite.entry == held.hash)?;
+                if matches!(invite.state, InviteState::Joined { .. }) {
+                    return None;
+                }
+                store.set().iter().find_map(|entry| {
+                    if entry.entry().kind != Kind::Join {
+                        return None;
+                    }
+                    let body = JoinBody::from_verified(&entry.entry().body).ok()?;
+                    if body.acceptance.invite != held.hash
+                        || projection
+                            .current_member(me)
+                            .is_some_and(|member| member.joined == Some(entry.hash()))
+                    {
+                        return None;
+                    }
+                    match projection.status(&entry.hash())? {
+                        EntryStatus::Void(found) => {
+                            void_refusal(found.reason).map(InviteRefusal::from)
+                        }
+                        EntryStatus::Valid => None,
+                    }
+                })
+            })
+            .ok()
+            .flatten()
+    }
+
     /// Review everything that may need work and start what is due: expire invites whose
     /// deadline passed, void the ones whose terms moved, and retry deliveries on their backoff.
     /// The daemon calls this about once a second; tests call it with an injected clock.
@@ -2448,10 +2614,52 @@ impl RoomJoin {
                     busy = true;
                     jobs.push(Job::Void(sent.hash));
                 }
+                SentState::Joined { join } => match sent.hand {
+                    VoidHand::Taken => {}
+                    VoidHand::Owed => {
+                        busy = true;
+                        jobs.push(Job::Hand(sent.hash));
+                    }
+                    // A join the record voids since: the invitee's own copy cannot see what
+                    // voided it, so the duty is written down before anything is sent.
+                    VoidHand::Unseen => {
+                        let voided = self
+                            .host
+                            .read_room(&sent.room, |store| invalidator(store, &join).is_some())
+                            .unwrap_or(false);
+                        if voided
+                            && self
+                                .book
+                                .change_sent(&sent.hash, |held| held.hand = VoidHand::Owed)
+                                .unwrap_or(false)
+                        {
+                            busy = true;
+                            jobs.push(Job::Hand(sent.hash));
+                        }
+                    }
+                },
                 _ => {}
             }
         }
         for held in &book.received {
+            // A join this host confirmed and its own copy now finds void (what voided it was
+            // handed to it): the card ends refused, and the copy is a kept one like any of a
+            // room this host is no member of.
+            if held.state == ReceivedState::Joined
+                && let Some(reason) = self.voided_join_of(held)
+            {
+                let hash = held.hash;
+                let ended = self
+                    .book
+                    .change_received(&hash, |card| {
+                        if card.state == ReceivedState::Joined {
+                            card.state = ReceivedState::Refused(reason);
+                        }
+                    })
+                    .unwrap_or(false);
+                changed |= ended;
+                continue;
+            }
             let mut owes = match (&held.state, &held.answer) {
                 (ReceivedState::Waiting, Some(StoredAnswer::Accept(_))) => true,
                 (ReceivedState::Declined, Some(StoredAnswer::Decline(_)))
@@ -2581,7 +2789,10 @@ impl RoomJoin {
     /// sleeps until work appears; with work it looks about once a second, and with rooms off it
     /// does nothing but read the switch every ten seconds.
     pub async fn run(this: Weak<Self>) {
-        let Some(wake) = this.upgrade().map(|join| Arc::clone(&join.wake)) else {
+        let Some((wake, mut record)) = this
+            .upgrade()
+            .map(|join| (Arc::clone(&join.wake), join.host.watch_record()))
+        else {
             return;
         };
         loop {
@@ -2591,18 +2802,30 @@ impl RoomJoin {
                 Some(join) if join.active.load(Ordering::SeqCst) => Some(TICK),
                 Some(_) => None,
             };
+            // A change of any room's record can void a join this host wrote or confirmed: the
+            // review looks at the joins then, and goes quiet again when none is.
+            let mut recorded = false;
             match pause {
                 Some(pause) => {
                     tokio::select! {
                         () = tokio::time::sleep(pause) => {}
                         () = wake.notified() => {}
+                        changed = record.changed() => recorded = changed.is_ok(),
                     }
                 }
-                None => wake.notified().await,
+                None => {
+                    tokio::select! {
+                        () = wake.notified() => {}
+                        changed = record.changed() => recorded = changed.is_ok(),
+                    }
+                }
             }
             let Some(join) = this.upgrade() else {
                 return;
             };
+            if recorded {
+                join.active.store(true, Ordering::SeqCst);
+            }
             join.tick().await;
         }
     }

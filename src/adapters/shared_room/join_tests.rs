@@ -1751,6 +1751,7 @@ fn a_row_that_settled_keeps_its_state_when_a_review_writes_late() {
             at_ms: None,
             terms: None,
             changed: ChangedTerms::default(),
+            hand: VoidHand::default(),
         })
         .map(|()| ((), true))
     })
@@ -2225,6 +2226,7 @@ async fn an_answer_the_closed_sets_cannot_name_is_not_signed_or_told_as_one() {
                 at_ms: None,
                 terms: None,
                 changed: ChangedTerms::default(),
+                hand: VoidHand::default(),
             })
             .map(|()| ((), true))
         })
@@ -2936,3 +2938,6 @@ fn the_new_void_reasons_of_the_record_refuse_a_join_with_the_words_the_closed_se
     assert_eq!(refusal_reason(JoinRefusal::Archived), None);
     assert_eq!(refusal_reason(JoinRefusal::Ended), None);
 }
+
+#[path = "join_void_tests.rs"]
+mod void;

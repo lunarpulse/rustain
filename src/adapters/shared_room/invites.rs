@@ -370,6 +370,21 @@ pub(super) struct StoredReceived {
     pub changed: ChangedTerms,
 }
 
+/// What this host owes the invitee of a join it wrote that the record later voided (AD-2803):
+/// the entry that voided it and what that entry rests on, since the invitee's own copy of the
+/// room cannot see them and would show the join for good.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum VoidHand {
+    /// The join stands as far as this host has looked.
+    #[default]
+    Unseen,
+    /// The record voids the join: the invalidator is owed to the invitee until it takes it.
+    Owed,
+    /// The invitee took the invalidator and its past, or refused it for good.
+    Taken,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredSent {
@@ -390,6 +405,9 @@ pub(super) struct StoredSent {
     /// Which terms changed, once the invite is void.
     #[serde(default)]
     pub changed: ChangedTerms,
+    /// The duty to hand the invitee what voided its join.
+    #[serde(default)]
+    pub hand: VoidHand,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -446,7 +464,12 @@ impl BookFile {
     /// [`BookError::Full`]: every kept invite still waits.
     pub(super) fn add_sent(&mut self, invite: StoredSent) -> Result<(), BookError> {
         if self.sent.len() >= MAX_SENT {
-            let settled = self.sent.iter().position(|held| !held.state.is_open());
+            // A row whose join the record voided keeps its place until the invitee has been
+            // handed what voided it.
+            let settled = self
+                .sent
+                .iter()
+                .position(|held| !held.state.is_open() && held.hand != VoidHand::Owed);
             self.sent.remove(settled.ok_or(BookError::Full)?);
         }
         self.sent.push(invite);

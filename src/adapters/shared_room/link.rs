@@ -755,8 +755,16 @@ fn resolve(
         let (key, recorded) = recorded(store, member).ok_or(SendError::NoRoute)?;
         (key, paired.or(recorded))
     } else {
-        // Bootstrap: a paired peer that is not a member, for an invite this host sent it.
-        let named = ask.invite.ok_or(SendError::NotMember)?;
+        // Bootstrap: a paired peer that is not a member, for an invite this host sent it. A
+        // hand-over push names no invite: the join this host wrote for the peer and the record
+        // voids is what makes it owed what voided the join.
+        let named = match ask.invite {
+            Some(named) => named,
+            None if ask.handover => {
+                super::join::voided_invite_for(store, local, &ask.to).ok_or(SendError::NotMember)?
+            }
+            None => return Err(SendError::NotMember),
+        };
         projection
             .invites()
             .iter()

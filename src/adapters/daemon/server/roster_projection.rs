@@ -878,3 +878,7 @@ fn peer_of(
 #[cfg(test)]
 #[path = "roster_projection_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+#[path = "roster_spend_tests.rs"]
+mod spend_tests;
