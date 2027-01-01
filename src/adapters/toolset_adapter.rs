@@ -2543,39 +2543,35 @@ impl ToolSetAdapter {
 
 impl ToolSetAdapter {
     /// `given`: the conversation of the call's turn and the plan file its model was told to
-    /// write. Without one the request carries no plan.
+    /// write. A turn that was given none (a subagent, `ask --dry-run`, a turn that began before
+    /// Plan mode) has nothing an approval could be about, so no request is sent.
     async fn execute_exit_plan_mode(
         &self,
         input: &serde_json::Value,
         given: Option<(&str, &std::path::Path)>,
     ) -> Result<ToolResult, ToolError> {
+        let Some((conversation, path)) = given else {
+            return Ok(ToolResult {
+                tool_use_id: String::new(),
+                content: "Nothing was sent for approval: this turn has no plan file. \
+                          Give the plan in your answer instead."
+                    .to_string(),
+                is_error: false,
+                images: Vec::new(),
+            });
+        };
         let summary = input
             .get("summary")
             .and_then(|v| v.as_str())
             .unwrap_or("Plan ready for review.");
 
         if let Some(ref tx) = self.event_tx {
-            let (conversation_id, plan_path, contents) = match given {
-                Some((conversation, path)) => (
-                    conversation.to_owned(),
-                    path.to_path_buf(),
-                    crate::adapters::plan_manager::read_existing_plan(path)
-                        .await
-                        .unwrap_or_default(),
-                ),
-                None => {
-                    let context = self.current_context.lock().await;
-                    let conversation = context
-                        .as_ref()
-                        .map(|c| c.conversation_id.clone())
-                        .unwrap_or_default();
-                    (conversation, PathBuf::new(), String::new())
-                }
-            };
             let _ = tx.send(AppEvent::PlanApprovalRequested {
-                conversation_id,
-                plan_path,
-                contents,
+                conversation_id: conversation.to_owned(),
+                plan_path: path.to_path_buf(),
+                contents: crate::adapters::plan_manager::read_existing_plan(path)
+                    .await
+                    .unwrap_or_default(),
                 summary: summary.to_string(),
             });
         }

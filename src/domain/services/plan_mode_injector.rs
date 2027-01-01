@@ -31,6 +31,10 @@ pub trait PlanModeInjector: Send + Sync {
     /// The plan file the last reminder of `conversation` named: the one its model knows. Most
     /// turns carry no reminder, and the host's current plan file may belong to another tab.
     fn told(&self, conversation: &str) -> Option<PathBuf>;
+
+    /// A turn of `conversation` runs without a plan file to write: its next Plan-mode turn is
+    /// told of the mode and the plan file again.
+    fn forget(&self, conversation: &str);
 }
 
 /// Shared, path-free plan-mode nudge for headless `--dry-run` (Story 13.1c, O7).
@@ -45,7 +49,9 @@ pub fn dry_run_reminder() -> &'static str {
 /// Default implementation of `PlanModeInjector`.
 ///
 /// Reminder cadence (validated against Kimi CLI behavior):
-/// - Turn 0 (first assistant turn): full reminder with plan-mode envelope.
+/// - The conversation's first Plan-mode turn, wherever in the conversation Plan mode starts:
+///   full reminder with plan-mode envelope. It is repeated until an assistant reply follows,
+///   because the request that carried it may have failed.
 /// - Every `reminder_every_n_turns` assistant turns: sparse one-line reminder.
 /// - All other turns: `None` (no injection).
 /// - Re-entry: once per Plan-mode activation, if the plan file already exists,
@@ -64,8 +70,14 @@ pub struct DefaultPlanInjector {
     pub reminder_every_n_turns: u32,
     /// Whether the re-entry reminder has already fired for this activation.
     reentry_fired: AtomicBool,
-    /// The plan file last named to each conversation's model.
-    told: Mutex<HashMap<String, PathBuf>>,
+    /// What each conversation's model was last told.
+    told: Mutex<HashMap<String, Told>>,
+}
+
+struct Told {
+    plan_file: PathBuf,
+    /// The conversation's assistant turns at that time.
+    assistant_turns: usize,
 }
 
 impl DefaultPlanInjector {
@@ -102,6 +114,7 @@ impl DefaultPlanInjector {
     fn reminder(
         &self,
         conv: &Conversation,
+        assistant_turns: usize,
         plan_file: &Path,
         existing_plan: Option<&str>,
     ) -> Option<String> {
@@ -116,23 +129,26 @@ impl DefaultPlanInjector {
             ));
         }
 
-        let assistant_turns = conv
-            .messages
-            .iter()
-            .filter(|m| !m.is_ephemeral_display() && m.role == MessageRole::Assistant)
-            .count();
-
-        match assistant_turns {
-            0 => Some(format!(
+        let heard = self
+            .told
+            .lock()
+            .unwrap()
+            .get(&conv.id)
+            .is_some_and(|told| told.assistant_turns < assistant_turns);
+        if !heard {
+            return Some(format!(
                 "<plan-mode>\n{}\n</plan-mode>",
                 self.full_reminder(plan_file)
-            )),
-            n if (n as u32).is_multiple_of(self.reminder_every_n_turns) => Some(format!(
-                "<plan-mode-reminder>\n{}\n</plan-mode-reminder>",
-                self.sparse_reminder(plan_file)
-            )),
-            _ => None,
+            ));
         }
+        (assistant_turns as u32)
+            .is_multiple_of(self.reminder_every_n_turns)
+            .then(|| {
+                format!(
+                    "<plan-mode-reminder>\n{}\n</plan-mode-reminder>",
+                    self.sparse_reminder(plan_file)
+                )
+            })
     }
 }
 
@@ -149,11 +165,19 @@ impl PlanModeInjector for DefaultPlanInjector {
         plan_file: &Path,
         existing_plan: Option<&str>,
     ) -> Option<String> {
-        let reminder = self.reminder(conv, plan_file, existing_plan)?;
-        self.told
-            .lock()
-            .unwrap()
-            .insert(conv.id.clone(), plan_file.to_path_buf());
+        let assistant_turns = conv
+            .messages
+            .iter()
+            .filter(|m| !m.is_ephemeral_display() && m.role == MessageRole::Assistant)
+            .count();
+        let reminder = self.reminder(conv, assistant_turns, plan_file, existing_plan)?;
+        self.told.lock().unwrap().insert(
+            conv.id.clone(),
+            Told {
+                plan_file: plan_file.to_path_buf(),
+                assistant_turns,
+            },
+        );
         Some(reminder)
     }
 
@@ -166,7 +190,12 @@ impl PlanModeInjector for DefaultPlanInjector {
     }
 
     fn told(&self, conversation: &str) -> Option<PathBuf> {
-        self.told.lock().unwrap().get(conversation).cloned()
+        let told = self.told.lock().unwrap();
+        told.get(conversation).map(|told| told.plan_file.clone())
+    }
+
+    fn forget(&self, conversation: &str) {
+        self.told.lock().unwrap().remove(conversation);
     }
 }
 
@@ -242,9 +271,16 @@ mod tests {
         assert!(r.contains(&plan_file().display().to_string()));
     }
 
+    /// An injector whose reminder the conversation's model got before its first reply.
+    fn told_at_the_start() -> DefaultPlanInjector {
+        let injector = DefaultPlanInjector::new();
+        injector.pre_turn(&make_conv(0), &plan_file(), None);
+        injector
+    }
+
     #[test]
     fn turn_5_returns_sparse_reminder() {
-        let injector = DefaultPlanInjector::new();
+        let injector = told_at_the_start();
         let conv = make_conv(5);
         let r = injector.pre_turn(&conv, &plan_file(), None).unwrap();
         assert!(r.contains("<plan-mode-reminder>"));
@@ -253,9 +289,41 @@ mod tests {
 
     #[test]
     fn turn_3_returns_none() {
-        let injector = DefaultPlanInjector::new();
+        let injector = told_at_the_start();
         let conv = make_conv(3);
         assert!(injector.pre_turn(&conv, &plan_file(), None).is_none());
+    }
+
+    #[test]
+    fn entering_mid_conversation_gives_the_full_reminder_until_a_reply_follows() {
+        for turns in 1..=6 {
+            let injector = DefaultPlanInjector::new();
+            let remind = |turns| injector.pre_turn(&make_conv(turns), &plan_file(), None);
+            // The second one: no reply followed, so the first request may have failed.
+            for _ in 0..2 {
+                let r = remind(turns).unwrap();
+                assert!(r.starts_with("<plan-mode>"), "{turns} turns: {r}");
+                assert!(r.contains("/plans/plan.md"), "{turns} turns: {r}");
+            }
+            assert_eq!(remind(turns + 1).is_some(), (turns + 1) % 5 == 0);
+        }
+    }
+
+    #[test]
+    fn a_turn_outside_plan_mode_makes_the_next_entry_a_new_one() {
+        let injector = told_at_the_start();
+        injector.forget("another conversation");
+        assert!(
+            injector
+                .pre_turn(&make_conv(1), &plan_file(), None)
+                .is_none()
+        );
+        injector.forget("c1");
+        assert_eq!(injector.told("c1"), None);
+        let r = injector
+            .pre_turn(&make_conv(2), &plan_file(), None)
+            .unwrap();
+        assert!(r.starts_with("<plan-mode>"), "{r}");
     }
 
     #[test]
@@ -271,7 +339,7 @@ mod tests {
 
     #[test]
     fn reentry_fires_only_once() {
-        let injector = DefaultPlanInjector::new();
+        let injector = told_at_the_start();
         let conv = make_conv(3);
         assert!(injector.reentry_pending());
         assert!(
@@ -280,17 +348,17 @@ mod tests {
                 .is_some()
         );
         assert!(!injector.reentry_pending());
-        // Second call follows the normal cadence (turn 3 -> None).
+        // The next turn follows the normal cadence (turn 4 -> None).
         assert!(
             injector
-                .pre_turn(&conv, &plan_file(), Some("existing plan"))
+                .pre_turn(&make_conv(4), &plan_file(), Some("existing plan"))
                 .is_none()
         );
     }
 
     #[test]
     fn a_missing_plan_leaves_reentry_pending() {
-        let injector = DefaultPlanInjector::new();
+        let injector = told_at_the_start();
         let conv = make_conv(3);
         assert!(injector.pre_turn(&conv, &plan_file(), None).is_none());
         assert!(injector.reentry_pending());
