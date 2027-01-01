@@ -24,10 +24,12 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import harness
+import pytest
 from fixtures.scene_provider import SceneStub
 from harness import RustainTUI, mode_segment
 from decision_frame_helpers import open_decision
 from keys import CTRL_P, CTRL_T, ENTER, ESC, SHIFT_TAB
+from test_story_10_x_subagent_llm_smoke import _HoldingProxy
 
 
 # ── Structural / non-API tests ─────────────────────────────────────────────
@@ -76,11 +78,14 @@ PLAN_DENIAL = "Plan mode is active; you cannot modify state. Revise the plan or 
 
 @contextmanager
 def _scene_tui(tmp_path, monkeypatch, name, turns, needles=None, private_home=False,
-               last_user_max=None):
+               last_user_max=None, allowed_tools=(), hold=None):
     """One isolated 80x24 leg: loopback SceneStub, scratch HOME and workspace, no ambient env.
 
-    ``allowed_tools=[]`` pre-allows nothing, so any tool the mode policy does not itself
+    ``allowed_tools`` pre-allows nothing by default, so any tool the mode policy does not itself
     allow or deny would have to open a permission prompt.
+
+    ``hold`` keeps back the first request whose last user text carries it, until the test sets
+    ``stub.held.release``.
 
     ``private_home`` puts HOME, the config dir and the XDG roots in a private directory under
     the runner's real home: outside /tmp (a sandbox writable root) and outside the workspace,
@@ -119,8 +124,11 @@ def _scene_tui(tmp_path, monkeypatch, name, turns, needles=None, private_home=Fa
                 "XDG_DATA_HOME": str(home / ".local" / "share"),
                 "XDG_CACHE_HOME": str(home / ".cache"),
             })
+        if hold:
+            stub.held = stack.enter_context(_HoldingProxy(stub.url, hold))
+            env["ANTHROPIC_BASE_URL"] = stub.held.url
         with RustainTUI(
-            build=False, workspace=workspace, allowed_tools=[], env_overrides=env,
+            build=False, workspace=workspace, allowed_tools=list(allowed_tools), env_overrides=env,
         ) as tui:
             assert tui._child.getwinsize() == (24, 80)
             yield tui, stub, persona, workspace
@@ -182,6 +190,15 @@ def _run_turn(tui, stub, message, turn_count, reply):
         lambda s: reply in s and _ready(s) and len(_turn_rows(stub)) == turn_count,
         f"{reply!r}, Ready and {turn_count} provider turns without a permission prompt",
     )
+
+
+def _told_plan(text, workspace):
+    """The plan file named by the plan-mode reminder in a request's ``text``."""
+    found = re.search(r"plan file at (\S+\.md)\)", text)
+    assert found, text
+    plan = Path(found.group(1))
+    assert plan.parent == workspace.resolve() / ".rustain" / "plans", plan
+    return plan
 
 
 def _sheet_text(screen, title):
@@ -366,17 +383,11 @@ def test_scene_exit_plan_card_keeps_its_own_plan_while_another_tab_plans(tmp_pat
         (approved, "end_turn", _text("plan approved turn finished")),
     ]
 
-    def told_plan(row):
-        found = re.search(r"plan file at (\S+\.md)\)", row["last_user"])
-        assert found, row
-        return Path(found.group(1))
-
     with _scene_tui(tmp_path, monkeypatch, "plancard", turns,
                     last_user_max=1000) as (tui, stub, _persona, workspace):
         _enter_mode(tui, "plan", "PLAN")
         _run_turn(tui, stub, "card one", 1, "first reply")
-        plan = told_plan(_turn_rows(stub)[0])
-        assert plan.parent == workspace.resolve() / ".rustain" / "plans", plan
+        plan = _told_plan(_turn_rows(stub)[0]["last_user"], workspace)
         plan.write_text(f"# Plan\n{line}\n", encoding="utf-8")
 
         # A second tab makes a plan of its own.
@@ -391,7 +402,7 @@ def test_scene_exit_plan_card_keeps_its_own_plan_while_another_tab_plans(tmp_pat
         tui.send_message("/plan on")
         tui.wait_until(lambda s: mode_segment(s) == "PLAN", "PLAN in the second tab")
         _run_turn(tui, stub, "other tab", 2, "other tab reply")
-        other = told_plan(_turn_rows(stub)[1])
+        other = _told_plan(_turn_rows(stub)[1]["last_user"], workspace)
         assert other != plan, other
 
         tui.send(ESC)
@@ -417,9 +428,79 @@ def test_scene_exit_plan_card_keeps_its_own_plan_while_another_tab_plans(tmp_pat
         assert _turn_rows(stub)[4]["last_user"] == f"The plan at {plan} {approved}", _turn_rows(stub)[4]
 
 
+@pytest.mark.parametrize("planned_before", [False, True])
+def test_scene_plan_mode_entered_mid_conversation_tells_the_model_its_plan_file(
+        tmp_path, monkeypatch, planned_before):
+    """The first request after Plan mode starts names the mode and the plan file although the
+    conversation already has replies, the last one outside Plan mode, so the approval card shows
+    that plan (DF-PLAN-MODE-ENTRY-UNTOLD)."""
+    line = "SCENE-MID-PLAN-LINE"
+    turns = [
+        *([("mid zero", "end_turn", _text("earlier planning reply"))] if planned_before else []),
+        ("mid one", "end_turn", _text("plain reply")),
+        ("mid two", "end_turn", _text("planning reply")),
+        ("mid three", "tool_use", _tool("exit_plan_mode", summary="Mid summary")),
+        ("Plan sent for user approval.", "end_turn", _text("plan awaiting operator")),
+    ]
+    # The reminder is on the conversation's first user message, which only the whole request
+    # shows: the holding proxy keeps the requests, and no request carries this text.
+    with _scene_tui(tmp_path, monkeypatch, "planmid", turns,
+                    hold="SCENE-HOLDS-NOTHING") as (tui, stub, _persona, workspace):
+        if planned_before:
+            _enter_mode(tui, "plan", "PLAN")
+            _run_turn(tui, stub, "mid zero", 1, "earlier planning reply")
+            _enter_mode(tui, "normal", "Normal")
+        _run_turn(tui, stub, "mid one", 1 + planned_before, "plain reply")
+        _enter_mode(tui, "plan", "PLAN")
+        _run_turn(tui, stub, "mid two", 2 + planned_before, "planning reply")
+        plain, planning = (json.dumps(body["messages"]) for body in stub.held.bodies[-2:])
+        assert "plan file" not in plain, plain
+        plan = _told_plan(planning, workspace)
+        plan.write_text(f"# Plan\n{line}\n", encoding="utf-8")
+
+        tui.send_message("mid three")
+        open_decision(tui, "Plan approval", ("[y] Approve",), timeout=20)
+        _screen, text = _stable_sheet(
+            tui, "Decision: Plan approval", lambda _s, t: "Summary: Mid summary" in t, timeout=15)
+        assert f"Plan Approval — {plan.name}" in text, text
+        assert line in text, text
+
+
+def test_scene_subagent_cannot_ask_for_the_sessions_plan_to_be_approved(tmp_path, monkeypatch):
+    """A subagent still running when Plan mode starts was given no plan file: its request for
+    approval raises no card, which an operator could only answer for the session's own plan, and
+    its model is told why (DF-EXIT-PLAN-WITHOUT-ASSIGNMENT)."""
+    child = "SCENE-CHILD-PROMPT"
+    turns = [
+        ("own plan", "end_turn", _text("own plan reply")),
+        ("delegate", "tool_use", _tool("task", description="Look around", prompt=child)),
+        (child, "tool_use", _tool("exit_plan_mode", summary="Child summary")),
+        ("Nothing was sent for approval", "end_turn", _text("child answer")),
+        ("child answer", "end_turn", _text("parent reply")),
+    ]
+    with _scene_tui(tmp_path, monkeypatch, "planchild", turns, last_user_max=1000,
+                    allowed_tools=["task"], hold=child) as (tui, stub, persona, workspace):
+        _enter_mode(tui, "plan", "PLAN")
+        _run_turn(tui, stub, "own plan", 1, "own plan reply")
+        _told_plan(_turn_rows(stub)[0]["last_user"], workspace).write_text("# The session's plan\n", encoding="utf-8")
+        _enter_mode(tui, "normal", "Normal")
+
+        tui.send_message("delegate")
+        assert stub.held.arrived.wait(30), tui.get_screen_text()
+        _enter_mode(tui, "plan", "PLAN")
+        stub.held.release.set()
+        screen = tui.wait_until(
+            lambda s: len(_turn_rows(stub)) == 5 and "parent reply" in s and _ready(s),
+            "the parent's reply after the subagent's answer", timeout=30)
+        assert "Needs you" not in screen and "Plan approval" not in screen, screen
+        _assert_wire(_turn_rows(stub), persona)
+        assert not stub.held.errors, stub.held.errors
+
+
 def test_scene_exit_plan_approval_starts_normal_turn(tmp_path, monkeypatch):
     """Real ``exit_plan_mode`` raises the approval card; real ``y`` leaves Plan mode and sends the
-    exact synthetic follow-up as the next provider request.
+    exact synthetic follow-up as the next provider request. Plan mode entered again after that
+    turn is told to the model again.
 
     Replaces 6_0d ``test_exit_plan_mode_triggers_approval_card`` and
     ``test_approve_plan_switches_to_normal_and_auto_fires``.
@@ -430,9 +511,10 @@ def test_scene_exit_plan_approval_starts_normal_turn(tmp_path, monkeypatch):
         ("write the plan then exit", "tool_use", _tool("exit_plan_mode", summary=summary)),
         ("Plan sent for user approval.", "end_turn", _text("plan awaiting operator")),
         (approved, "end_turn", _text("plan approved turn finished")),
+        ("plan again", "end_turn", _text("planning again reply")),
     ]
     with _scene_tui(tmp_path, monkeypatch, "planexit", turns,
-                    needles={"approved": approved}) as (tui, stub, persona, workspace):
+                    needles={"approved": approved}, hold="SCENE-HOLDS-NOTHING") as (tui, stub, persona, workspace):
         _enter_mode(tui, "plan", "PLAN")
         tui.send_message("write the plan then exit")
         # The turn ends with the approval parked behind the Needs-you chip (typed during the
@@ -497,3 +579,9 @@ def test_scene_exit_plan_approval_starts_normal_turn(tmp_path, monkeypatch):
         assert [r["request_observations"]["needle_present"] for r in rows] == [
             {"approved": False}, {"approved": False}, {"approved": True},
         ], rows
+
+        # The approved turn ran without a plan file although the mode changed only after it started.
+        plan_file = Path(stored.removeprefix("The plan at ").removesuffix(" " + approved))
+        _enter_mode(tui, "plan", "PLAN")
+        _run_turn(tui, stub, "plan again", 4, "planning again reply")
+        assert _told_plan(json.dumps(stub.held.bodies[-1]["messages"]), workspace) == plan_file

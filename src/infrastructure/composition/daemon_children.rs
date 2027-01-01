@@ -47,9 +47,9 @@ pub fn revoke_hook(slot: &AuthoritySlot) -> Arc<dyn Fn(&AgentId) + Send + Sync> 
 
 /// The tools a profile narrows its workers to: `[tools.config.delegation] leaf_tools = [..]`
 /// (Story 26.11, replay confinement). Absent is the daemon's ordinary worker. The list only
-/// narrows what the worker definition already holds; every other key, an empty or non-string
-/// list and a blank name is an error, so a daemon never starts with a confinement it
-/// misread.
+/// narrows what the worker definition already holds; the string `"none"` gives the worker no
+/// tool at all. Every other key, an empty or non-string list, any other string and a blank name
+/// is an error, so a daemon never starts with a confinement it misread.
 pub fn delegation_policy(
     selection: &crate::domain::models::profile::ProfileSelection,
 ) -> Result<DelegationPolicy, String> {
@@ -83,6 +83,14 @@ pub fn delegation_policy(
             leaf_tools: None,
         });
     };
+    // "none" is spelled out: an empty list stays an error, so a list that lost its names is
+    // never read as a worker without tools.
+    if list.as_str() == Some("none") {
+        return Ok(DelegationPolicy {
+            enabled,
+            leaf_tools: Some(Vec::new()),
+        });
+    }
     let names: Vec<String> = list
         .as_array()
         .and_then(|items| {
@@ -91,7 +99,7 @@ pub fn delegation_policy(
                 .map(|item| item.as_str().map(str::to_owned))
                 .collect()
         })
-        .ok_or_else(|| bad("leaf_tools must be a list of tool names"))?;
+        .ok_or_else(|| bad("leaf_tools must be a list of tool names, or \"none\""))?;
     if names.is_empty() || names.iter().any(|name| name.trim().is_empty()) {
         return Err(bad("leaf_tools must name at least one tool, none blank"));
     }
@@ -165,6 +173,8 @@ pub struct InstallParts<'a> {
     pub event_capacity: usize,
     pub sandbox_policy: Arc<tokio::sync::RwLock<SandboxPolicy>>,
     pub ledger: Arc<dyn UsageLedgerPort>,
+    /// The daemon's daily-cap reservations, shared with its own turns.
+    pub daily: Arc<crate::infrastructure::subagent::DailyFunding>,
     pub config: Arc<arc_swap::ArcSwap<AppConfig>>,
     /// The sandbox confines the commands a child starts; without it the worker has no command
     /// tool.
@@ -271,14 +281,15 @@ impl DaemonDelegation {
                 spool: prepared.spool.clone(),
                 authority: prepared.authority.clone(),
                 root_authority: prepared.root.clone(),
-                ledger: parts.ledger,
+                ledger: parts.ledger.clone(),
             },
             &config,
         );
         // The configured allowances apply as in the terminal. Every daemon child is metered
         // either way: it is routed through its own pinned target, so each admitted provider
         // attempt writes its own receipt to the session ledger.
-        let (runner, _) = with_configured_limits(runner, &config, true);
+        // Every attempt is also held against the daily spend cap, when one is set.
+        let (runner, _) = with_configured_limits(runner, &config, true, Some(parts.daily.clone()));
         let runner: Arc<dyn crate::domain::ports::SubagentRunner> = Arc::new(runner);
         let commands_confined = parts.commands_confined;
         let provider = foreground_provider(

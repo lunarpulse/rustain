@@ -30,6 +30,8 @@ pub struct ChildBudgetPolicy {
     tokens: Option<u64>,
     cost_micros: Option<u64>,
     pricing: Arc<HashMap<String, PricingConfig>>,
+    /// Story 26.11: the host's daily spend cap, when a child's attempts are reserved against it.
+    daily: Option<Arc<super::DailyFunding>>,
 }
 
 impl ChildBudgetPolicy {
@@ -43,7 +45,15 @@ impl ChildBudgetPolicy {
             tokens,
             cost_micros,
             pricing: Arc::new(pricing),
+            daily: None,
         })
+    }
+
+    /// Story 26.11: also reserve every attempt of a child against the daily spend cap.
+    #[must_use]
+    pub fn with_daily(mut self, daily: Option<Arc<super::DailyFunding>>) -> Self {
+        self.daily = daily;
+        self
     }
 
     /// Story 26.11: a policy that enforces nothing but measures every attempt, so a child with
@@ -53,6 +63,7 @@ impl ChildBudgetPolicy {
             tokens: None,
             cost_micros: None,
             pricing: Arc::new(pricing),
+            daily: None,
         }
     }
 
@@ -165,6 +176,7 @@ type Guarded = parking_lot::Mutex<Account>; // CONFORMANCE_EXCEPTION_STD_SYNC_LO
 pub struct ChildSpend {
     account: Guarded,
     pricing: Arc<HashMap<String, PricingConfig>>,
+    daily: Option<Arc<super::DailyFunding>>,
     parent: Option<Arc<ChildSpend>>,
 }
 
@@ -190,8 +202,14 @@ impl ChildSpend {
                 ..Account::default()
             }),
             pricing: policy.pricing.clone(),
+            daily: policy.daily.clone(),
             parent,
         })
+    }
+
+    /// The daily spend cap this child's attempts are reserved against, when the host has one.
+    pub fn daily(&self) -> Option<&Arc<super::DailyFunding>> {
+        self.daily.as_ref()
     }
 
     /// This allowance and every ancestor's, nearest first.
@@ -464,6 +482,13 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    /// The request was never sent: give everything back and charge nothing.
+    pub fn release(mut self) {
+        for node in std::mem::take(&mut self.chain) {
+            node.settle_here((self.tokens, self.cost), (0, 0), Settled::Released, false);
+        }
+    }
+
     /// Replace the reservation with what the operation measured (`Some`), or
     /// charge the whole reservation when its usage is not established (`None`).
     pub fn settle(&mut self, measured: Option<&TokenUsage>) {

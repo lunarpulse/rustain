@@ -855,6 +855,7 @@ fn runtime(storage: Arc<dyn StoragePort>, ws: &Path) -> Arc<DaemonTurnRuntime> {
     let approval = ApprovalRuntime::new(64, Arc::new(NoOpApprovalPersistence));
     let tool_scheduler = ToolScheduler::new(security.clone(), tools.clone(), approval.clone(), 64);
     Arc::new(DaemonTurnRuntime {
+        daily: None,
         hooks: None,
         recipient_context: Arc::new(Default::default()),
         provider: build(),

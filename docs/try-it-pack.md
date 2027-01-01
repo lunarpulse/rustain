@@ -71,14 +71,15 @@ The run refuses to start as root, on a kernel older than Linux 5.11, and when de
 already open in your shell (`63<file`); it refuses a pack whose scenes call a tool that is not
 known to start no process, because a child of such a tool is outside the run's teardown. The one
 exception is hq's own foreground worker (`task` with exactly a `description` and a `prompt`, called
-by hq's agent; scene 4): it runs inside hq's daemon, not as a process of its own, and the model
-can choose no process for it to start. (Its file tools go through the sandbox's own file helper,
-which rustain may start inside the daemon's process group the first time a file is read or
-written; it is not chosen by the model and ends with the daemon, and the run's teardown checks it
-with every other process of the run.) It is asked for
+by hq's agent; scene 4): it runs inside hq's daemon, not as a process of its own, and it holds no
+tool at all. It has no file tool (those go through the sandbox's own file helper, a process the
+daemon starts) and no command tool, so it starts no process; the replay's worker answers with the
+recorded reply. (The two agents' own `Read`, `Write` and `Edit` calls, which a scene may script,
+still go through that helper; it starts inside the daemon's process group, ends with the daemon and
+is checked by the run's teardown with every other process of the run.) The worker is asked for
 by hq's writer and runs only after the writer allows the launch card, with a profile the run wrote
-that limits the worker to `Read`, `Write` and `Edit`; the daemon holds the worker to that at
-dispatch, so a request for any other tool is refused there as well as in the check made before the
+that gives it no tool (`leaf_tools = "none"`); the daemon holds the worker to that at
+dispatch, so a request for any tool is refused there as well as in the check made before the
 run starts. A named agent, a model or backend choice, a resumed, background, batched or isolated
 task, or any other key on the call refuses the pack. Each refusal is said before anything is made.
 

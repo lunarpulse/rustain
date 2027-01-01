@@ -45,6 +45,7 @@ fn runtime(
         64,
     );
     Arc::new(DaemonTurnRuntime {
+        daily: None,
         hooks: None,
         recipient_context: Arc::new(Default::default()),
         provider,

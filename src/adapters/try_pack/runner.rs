@@ -151,10 +151,11 @@ const CHILDLESS_TOOLS: [&str; 4] = ["converse_with_peer", "Read", "Write", "Edit
 /// its catalogue; with an empty list the worker would have none and could not be routed.
 const REPLAY_MODEL: &str = "claude-sonnet-4-6";
 
-/// The tools of the pack's one local worker: the process-free file tools alone. This is what
-/// the daemon's worker is narrowed to by the actors' profile (`leaf_tools`), so a call outside
-/// it is refused at dispatch, whatever a request asks for.
-const WORKER_TOOLS: [&str; 3] = ["Read", "Write", "Edit"];
+/// The pack's one local worker holds no tool at all. The actors' profile says so
+/// (`leaf_tools = "none"`), so a call the model makes is refused at dispatch whatever a request
+/// asks for. The file tools are not offered either: they go through the sandbox's workspace file
+/// helper, a process the daemon starts, and the worker of a replay starts none.
+const WORKER_TOOLS: &str = "none";
 
 /// What a replay is asked to do.
 #[derive(Debug, Clone)]
@@ -257,17 +258,12 @@ pub fn alias_of(endpoint_hex: &str) -> String {
 /// written to by this actor's agent, each by its peer id. The operator's own profile is never
 /// read or written: this one lives in the actor's own configuration directory.
 fn profile_files(actor: &str, ids: &[(String, String)]) -> Vec<(PathBuf, String)> {
-    // The one local worker the pack allows holds the process-free file tools alone: the
-    // daemon enforces it at dispatch, in addition to the preflight over the scripts.
-    let leaf_tools = WORKER_TOOLS
-        .iter()
-        .map(|tool| format!("\"{tool}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
+    // The one local worker the pack allows holds no tool: the daemon enforces it at dispatch,
+    // in addition to the preflight over the scripts.
     // Only hq delegates: srv's daemon offers no `task` at all, so the daemon itself refuses
     // what the scripts check ahead of the run.
     let delegation = if actor == HQ {
-        format!("leaf_tools = [{leaf_tools}]")
+        format!("leaf_tools = \"{WORKER_TOOLS}\"")
     } else {
         "enabled = false".to_owned()
     };
@@ -325,9 +321,8 @@ pub(super) fn end_provider(responder: &Responder, reason: &str) {
 
 /// Refuse a pack that can start a tool child: its teardown does not reach one (F267B-1). The
 /// one delegation allowed is hq's foreground `task` of exactly a description and a prompt, whose
-/// worker holds [`WORKER_TOOLS`] alone: it runs in the daemon, in the run's own process tree,
-/// and the model can choose no process for it (the sandbox's own file helper may start inside
-/// the daemon and is covered by the run's teardown).
+/// worker holds no tool (`WORKER_TOOLS`): it runs in the daemon, in the run's own process tree,
+/// does its work with no file or command tool, and starts no process at all.
 fn refuse_tool_children(plan: &[&Scene]) -> Result<(), String> {
     for scene in plan {
         for (actor, persona) in scene.personas.present() {
@@ -1784,7 +1779,7 @@ mod tests {
     }
 
     #[test]
-    fn the_actors_profile_narrows_the_worker_to_the_process_free_file_tools() {
+    fn the_actors_profile_gives_the_worker_no_tool_at_all() {
         let delegation = |actor: &str| -> toml::Table {
             let files = profile_files(actor, &[]);
             let table: toml::Table = files[0].1.parse().expect("the profile is TOML");
@@ -1794,17 +1789,10 @@ mod tests {
                 .clone()
         };
         let hq = delegation(HQ);
-        let leaf: Vec<&str> = hq["leaf_tools"]
-            .as_array()
-            .expect("leaf_tools")
-            .iter()
-            .filter_map(toml::Value::as_str)
-            .collect();
-        assert_eq!(leaf, WORKER_TOOLS);
+        // The word `none`, not an empty list: a list that lost its names is refused by the
+        // daemon, never read as a worker without tools.
+        assert_eq!(hq["leaf_tools"].as_str(), Some("none"));
         assert!(!hq.contains_key("enabled"));
-        for tool in leaf {
-            assert!(CHILDLESS_TOOLS.contains(&tool), "{tool} is a file tool");
-        }
         // srv never delegates: its daemon offers no `task`.
         let srv = delegation(SRV);
         assert_eq!(srv["enabled"].as_bool(), Some(false));

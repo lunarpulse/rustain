@@ -56,16 +56,6 @@ impl PlanManager {
         let path = self.plans_dir.join(format!("{slug}.md"));
         PlanFile { slug, path }
     }
-
-    /// The plan an answered approval is about: the file its card showed, else (it showed
-    /// none) the one the session names.
-    pub fn answered_plan(&self, shown: PathBuf, meta: &mut SessionMeta) -> PathBuf {
-        if shown.as_os_str().is_empty() {
-            self.plan_file_for(meta).path
-        } else {
-            shown
-        }
-    }
 }
 
 /// The text of a plan file, for re-entry and approval: `None` when nothing exists at `path`,
@@ -110,21 +100,6 @@ mod tests {
         let mut meta = make_meta();
         let plan = manager.plan_file_for(&mut meta);
         assert_eq!(plan.slug, "seeded-slug");
-    }
-
-    #[test]
-    fn an_answer_is_about_the_plan_its_card_showed() {
-        let manager = PlanManager::new("/plans".into());
-        let mut meta = make_meta();
-        meta.plan_slug = Some("own".to_string());
-        assert_eq!(
-            manager.answered_plan("/plans/shown.md".into(), &mut meta),
-            PathBuf::from("/plans/shown.md")
-        );
-        assert_eq!(
-            manager.answered_plan(PathBuf::new(), &mut meta),
-            PathBuf::from("/plans/own.md")
-        );
     }
 
     #[tokio::test]

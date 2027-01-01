@@ -312,8 +312,8 @@ mod replay {
     }
 
     /// The ids of `pid` and everything below it, and of every process whose environment names
-    /// `root` (the run's own directories). The sandbox's file helper, which a worker's file
-    /// tool may start inside the daemon, is below the launcher and so is in the set.
+    /// `root` (the run's own directories). The sandbox's file helper, which an agent's file
+    /// tool may start inside a daemon, is below the launcher and so is in the set.
     fn run_processes(pid: u32, root: &Path) -> std::collections::BTreeSet<u32> {
         let mut parents = Vec::new();
         let mut marked = std::collections::BTreeSet::new();
@@ -359,6 +359,38 @@ mod replay {
         found
     }
 
+    /// The pid of `side`'s daemon among `ids` (its home is `.../a/<side>/h`) and every process
+    /// whose parent it is.
+    fn daemon_children(ids: &std::collections::BTreeSet<u32>, side: &str) -> (u32, Vec<u32>) {
+        let home = format!("/a/{side}/h");
+        let field =
+            |id: u32, file: &str| std::fs::read(format!("/proc/{id}/{file}")).unwrap_or_default();
+        let daemon = ids
+            .iter()
+            .copied()
+            .find(|id| {
+                let cmdline = String::from_utf8_lossy(&field(*id, "cmdline")).replace('\0', " ");
+                let environ = field(*id, "environ");
+                cmdline.contains("daemon start --foreground")
+                    && environ
+                        .split(|byte| *byte == 0)
+                        .any(|var| var.starts_with(b"HOME=") && var.ends_with(home.as_bytes()))
+            })
+            .unwrap_or_else(|| panic!("no {side} daemon among the run's processes: {ids:?}"));
+        let below = ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                String::from_utf8_lossy(&field(*id, "stat"))
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                    .and_then(|ppid| ppid.parse::<u32>().ok())
+                    == Some(daemon)
+            })
+            .collect();
+        (daemon, below)
+    }
+
     fn alive(id: u32) -> bool {
         std::fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|stat| {
             stat.rsplit_once(')')
@@ -389,6 +421,18 @@ mod replay {
             std::thread::sleep(Duration::from_millis(100));
         }
         let before = run_processes(child.id(), root.path());
+        // The worker is running (its request is the one held) and hq's daemon has no process
+        // below it: the only process a worker's file tool starts is the sandbox's file helper,
+        // which lives as long as its daemon, so a look now would see it. The worker holds no
+        // tool. (The daemon test `a_worker_with_no_tools_is_offered_none_and_starts_no_process`
+        // polls the daemon's children over the worker's whole interval, with a control; neither
+        // is a trace of births.)
+        // srv is not asked: its own agent's file use may start the sandbox's file helper.
+        let (hq_daemon, below_hq) = daemon_children(&before, "hq");
+        assert!(
+            below_hq.is_empty(),
+            "hq's daemon {hq_daemon} has processes below it while its worker runs: {below_hq:?}"
+        );
         assert!(before.len() > 3, "the run's processes: {before:?}");
         Command::new("kill")
             .args(["-INT", &child.id().to_string()])

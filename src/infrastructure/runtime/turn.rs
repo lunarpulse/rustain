@@ -27,6 +27,7 @@ use crate::domain::services::tool_scheduler::{ToolExecutionBound, ToolScheduler,
 
 use super::ask_limits::{AskExecution, Interruption, deadline_elapsed, interruptible};
 use super::failover::{Next, TERMINAL_GRACE, TurnRoute, estimated_request_tokens};
+use crate::infrastructure::subagent::{DailyFunding, DailyGrant};
 
 /// Request-local material assembled for one replacement destination of a
 /// routed turn, from the same canonical turn but for ITS context window.
@@ -503,6 +504,27 @@ struct UnsettledReceipt {
     /// Counted from construction (before the provider call can be aborted) until
     /// the settlement ends: shutdown never sees zero while a receipt is owed.
     pending: Option<PendingReceipt>,
+    /// The operation's hold on the daily spend cap (Story 26.11), settled with its row.
+    daily: Option<DailyGrant>,
+}
+
+// The daemon's daily-cap funding for the turns it runs (Story 26.11). A daemon with a cap sets
+// it around every turn it spawns; every other caller (standalone, cron without a daemon,
+// tests) has none and is unchanged.
+tokio::task_local! {
+    pub static DAILY_FUNDING: Arc<DailyFunding>;
+}
+
+/// The operation's row under the cap: the hold's identity, and the worst case as its counters
+/// unless its usage was proved.
+fn under_cap(entry: &mut UsageLedgerEntry, grant: &DailyGrant, proved: bool) {
+    grant.stamp(entry);
+    if !proved {
+        entry.usage = TokenUsage {
+            parent_ctx: entry.usage.parent_ctx,
+            ..grant.worst_case_usage().clone()
+        };
+    }
 }
 
 impl UnsettledReceipt {
@@ -512,6 +534,7 @@ impl UnsettledReceipt {
             entry: Some(entry),
             armed: false,
             pending: Some(PendingReceipt::new()),
+            daily: None,
         }
     }
 
@@ -527,6 +550,7 @@ impl UnsettledReceipt {
 impl Drop for UnsettledReceipt {
     fn drop(&mut self) {
         let pending = self.pending.take();
+        let daily = self.daily.take();
         if !self.armed {
             return;
         }
@@ -538,11 +562,20 @@ impl Drop for UnsettledReceipt {
             return;
         };
         entry.timestamp_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(grant) = &daily {
+            // Abandoned: its usage is unknown, so the row carries the worst case.
+            under_cap(&mut entry, grant, false);
+        }
         let ledger = Arc::clone(&self.ledger);
         let pending = pending.unwrap_or_else(PendingReceipt::new);
         drop(runtime.spawn(async move {
             let _pending = pending;
-            if let Err(e) = ledger.append(entry).await {
+            let append = ledger.append(entry);
+            let written = match daily {
+                Some(grant) => grant.settle(append).await,
+                None => append.await,
+            };
+            if let Err(e) = written {
                 tracing::error!("Usage ledger append failed for an abandoned call: {e}");
             }
         }));
@@ -1550,11 +1583,60 @@ async fn run_turn_body(
         );
         let mut call_messages = messages.clone();
         let call_options = options.clone();
+        let mut cap_refused = false;
         let provider_call = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
-            plan.is_some() || limited || injection.is_some(),
+            plan.is_some()
+                || limited
+                || injection.is_some()
+                // A capped parent funds one send: a possibly billed one is never sent again.
+                || DAILY_FUNDING.try_with(|_| ()).is_ok(),
             async {
                 if let Some(execution) = &mut ask_execution {
                     execution.mark_admitted();
+                }
+                admitted = true;
+                // A capped daemon holds this request's worst case before it is sent, and a
+                // request the cap refuses is never made: no row, no span, nothing sent. This is
+                // first, before the peer block's authority is decided again below: nothing that
+                // can wait may sit between that decision and the provider open.
+                if let Ok(funding) = DAILY_FUNDING.try_with(Arc::clone) {
+                    let mut proto = Box::new(
+                        unsettled
+                            .entry
+                            .clone()
+                            .expect("the receipt template is present until its settlement"),
+                    );
+                    proto.timestamp_ms = chrono::Utc::now().timestamp_millis();
+                    // Priced by the entry that serves it, never by the router in front of it.
+                    proto.provider_id = super::room_dispatch::serving_id(dispatch.as_ref());
+                    // Boxed: this future is awaited inside the turn's already large one. The
+                    // steering text and the peer block are still to join: their size is
+                    // `extra_tokens`.
+                    match Box::pin(
+                        funding.admit(
+                            proto,
+                            ((estimated_request_tokens(&call_messages, &call_options)
+                                + extra_tokens) as u64)
+                                .saturating_mul(3),
+                            u64::from(call_options.max_tokens),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(grant) => unsettled.daily = grant,
+                        Err(stop) => {
+                            cap_refused = true;
+                            // Taken from the mailbox and never sent: said so, never silent.
+                            if let Some(mailbox) = steering.as_ref()
+                                && steer_text.take().is_some()
+                            {
+                                mailbox.unsent();
+                            }
+                            return Err(crate::domain::errors::ProviderError::RoomRefused(
+                                stop.words(),
+                            ));
+                        }
+                    }
                 }
                 // Steering rides the trailing tool-result user message so the
                 // continuation stays in the same provider turn; any other tail leaves
@@ -1621,7 +1703,6 @@ async fn run_turn_body(
                 }
                 // Not applied (cancelled before dispatch): dropped here, reported unsent.
                 drop(injection.take());
-                admitted = true;
                 unsettled.armed = true;
                 if let Some(work) = &work {
                     work.call_admitted(security.current_mode());
@@ -1934,15 +2015,28 @@ async fn run_turn_body(
                 &call,
                 Ok(Err(crate::domain::errors::ProviderError::ConnectFailed(_)))
             );
+        let mut daily = unsettled.daily.take();
+        // A request the room refused was never sent: under the cap it gives its hold back and
+        // writes no row, as a request the cap refused does.
+        let unsent = cap_refused
+            || (daily.is_some()
+                && matches!(
+                    &call,
+                    Ok(Err(crate::domain::errors::ProviderError::RoomRefused(_)))
+                ));
+        if unsent && let Some(grant) = daily.take() {
+            grant.release();
+        }
         let mut ledger_entry = unsettled.take();
         let mut accounting = Ok(());
-        if !interrupted
-            || !limited
-            || plan.is_some()
-            || usage.is_some()
-            || ask_execution
-                .as_ref()
-                .is_some_and(AskExecution::money_configured)
+        if !unsent
+            && (!interrupted
+                || !limited
+                || plan.is_some()
+                || usage.is_some()
+                || ask_execution
+                    .as_ref()
+                    .is_some_and(AskExecution::money_configured))
         {
             ledger_entry.timestamp_ms = chrono::Utc::now().timestamp_millis();
             ledger_entry.usage = usage.unwrap_or(TokenUsage {
@@ -1953,11 +2047,19 @@ async fn run_turn_body(
                 cache_read_tokens: None,
                 reasoning_tokens: None,
             });
+            // Under the daily cap a snapshot is proof only when the response ended: cut off,
+            // cancelled or failed after one, the rest of it is unknown and stays charged.
+            // (A response whose tail ran past the grace is already unproved: `drain_expired`
+            // cleared its proof above.)
+            let observed = observed && (daily.is_none() || !interrupted);
             ledger_entry.provenance = Some(if observed {
                 UsageProvenance::Observed
             } else {
                 UsageProvenance::Unknown
             });
+            if let Some(grant) = &daily {
+                under_cap(&mut ledger_entry, grant, observed);
+            }
             if let Some(execution) = &mut ask_execution {
                 accounting = execution.price_settled_call(&ledger_entry);
             }
@@ -1968,7 +2070,11 @@ async fn run_turn_body(
                 ledger_entry.clone()
             });
             let mut appended = true;
-            if let Err(e) = append_owned(&ledger, ledger_entry).await {
+            let written = match daily {
+                Some(grant) => grant.settle(append_owned(&ledger, ledger_entry)).await,
+                None => append_owned(&ledger, ledger_entry).await,
+            };
+            if let Err(e) = written {
                 if open_failed {
                     tracing::warn!("Usage ledger append failed on error path: {e}");
                 } else {
@@ -3975,6 +4081,311 @@ mod local_trace_tests {
         assert_eq!(
             rows_with_late_usage(Duration::from_millis(5)).await,
             vec![(7, 3, Some(UsageProvenance::Observed))]
+        );
+    }
+
+    // ── the daemon's daily cap (Story 26.11) ──────────────────────────
+
+    type Events = Arc<parking_lot::Mutex<Vec<&'static str>>>;
+
+    /// A ledger that says when the cap's funding read it, and reads empty.
+    struct FundingLedger(Events);
+
+    #[async_trait]
+    impl UsageLedgerPort for FundingLedger {
+        async fn append(&self, _: UsageLedgerEntry) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn read_session(&self, _: &str) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn read_since(
+            &self,
+            _: i64,
+            _: crate::domain::ports::LedgerReadMode,
+        ) -> Result<Vec<UsageLedgerEntry>, StorageError> {
+            self.0.lock().push("funded");
+            Ok(Vec::new())
+        }
+    }
+
+    /// A provider that says when it was opened and whether the turn forbade an ambiguous
+    /// resend, and, as `router`, answers for the entry `serving`.
+    struct Probe {
+        id: &'static str,
+        serving: Option<Arc<Probe>>,
+        events: Events,
+        resend_forbidden: Arc<parking_lot::Mutex<Vec<bool>>>,
+        opened: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl StreamingProvider for Probe {
+        async fn stream_completion(
+            &self,
+            _: Vec<Message>,
+            _: CompletionOptions,
+        ) -> Result<futures::stream::BoxStream<'static, StreamChunk>, ProviderError> {
+            self.events.lock().push("open");
+            self.opened
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.resend_forbidden.lock().push(
+                crate::adapters::provider::NO_AMBIGUOUS_RESEND
+                    .try_with(|forbidden| *forbidden)
+                    .unwrap_or(false),
+            );
+            Ok(Box::pin(
+                futures::stream::iter(vec![
+                    usage_chunk(5, 1),
+                    text(),
+                    terminal(StopReason::EndTurn),
+                ])
+                .map(tick)
+                .chain(eof_tick()),
+            ))
+        }
+        async fn abort(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            self.id.into()
+        }
+        fn delegate(&self, _: Option<&str>) -> Option<Arc<dyn StreamingProvider>> {
+            self.serving
+                .clone()
+                .map(|serving| serving as Arc<dyn StreamingProvider>)
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(&self) -> Result<ProbeOutcome, ProviderError> {
+            Ok(ProbeOutcome {
+                latency: Duration::ZERO,
+            })
+        }
+    }
+
+    struct Capped {
+        funding: Arc<DailyFunding>,
+        events: Events,
+        resend_forbidden: Arc<parking_lot::Mutex<Vec<bool>>>,
+        opened: Arc<std::sync::atomic::AtomicUsize>,
+        provider: Arc<dyn StreamingProvider>,
+        _holds: tempfile::TempDir,
+    }
+
+    /// A daily cap of `limit_usd` over `pricing`, and a provider answering as `router` for the
+    /// entry `serving` when `routed`.
+    fn capped(
+        limit_usd: f64,
+        pricing: std::collections::HashMap<String, crate::domain::models::pricing::PricingConfig>,
+        routed: bool,
+    ) -> Capped {
+        let events: Events = Arc::default();
+        let resend_forbidden = Arc::default();
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entry = |id, serving| Probe {
+            id,
+            serving,
+            events: events.clone(),
+            resend_forbidden: Arc::clone(&resend_forbidden),
+            opened: opened.clone(),
+        };
+        let provider: Arc<dyn StreamingProvider> = if routed {
+            Arc::new(entry("router", Some(Arc::new(entry("serving", None)))))
+        } else {
+            Arc::new(entry("plain", None))
+        };
+        let holds = tempfile::tempdir().unwrap();
+        let mut config = crate::domain::models::AppConfig::default();
+        config.pricing = pricing;
+        config.budget.daily_limit_usd = Some(limit_usd);
+        let funding = DailyFunding::new(
+            Arc::new(arc_swap::ArcSwap::from_pointee(config)),
+            Arc::new(FundingLedger(events.clone())),
+            holds.path().to_path_buf(),
+        );
+        Capped {
+            funding,
+            events,
+            resend_forbidden,
+            opened,
+            provider,
+            _holds: holds,
+        }
+    }
+
+    async fn run_capped(capped: &Capped, recorder: &Arc<Recorder>) {
+        let (fut, _rx) = turn_with(
+            Wiring {
+                provider: capped.provider.clone(),
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: Gate::Open,
+                ask: None,
+                cancel: CancellationToken::new(),
+            },
+            recorder,
+            false,
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            DAILY_FUNDING.scope(capped.funding.clone(), fut),
+        )
+        .await
+        .expect("the turn ends");
+    }
+
+    fn cheap() -> std::collections::HashMap<String, crate::domain::models::pricing::PricingConfig> {
+        crate::domain::services::cost_calculator::test_support::pricing(
+            "test",
+            0.0,
+            1.0,
+            0.0,
+            Some(0.0),
+        )
+    }
+
+    /// A capped parent funds one send: a request that may have been billed is never sent again
+    /// on the original hold. The turn says so to the provider; an uncapped turn does not.
+    #[tokio::test]
+    async fn a_capped_parent_turn_forbids_an_ambiguous_resend() {
+        let capped = capped(100.0, cheap(), false);
+        run_capped(&capped, &Arc::new(Recorder::default())).await;
+        assert_eq!(*capped.resend_forbidden.lock(), [true]);
+        // The control: the same turn with no cap in force.
+        let recorder = Arc::new(Recorder::default());
+        let (fut, _rx) = turn_with(
+            Wiring {
+                provider: capped.provider.clone(),
+                security: Arc::new(crate::adapters::noop::NoOpSecurity),
+                tools: Arc::new(crate::adapters::noop::NoOpToolSet),
+                gate: Gate::Open,
+                ask: None,
+                cancel: CancellationToken::new(),
+            },
+            &recorder,
+            false,
+        );
+        fut.await;
+        assert_eq!(*capped.resend_forbidden.lock(), [true, false]);
+    }
+
+    /// A parent that reaches the provider through a router is priced by the entry that serves
+    /// it. Here the serving entry's own tariff is dear and the model-only one cheap: priced as
+    /// `router` (no tariff of its own) the request would fit, priced as `serving` it does not.
+    #[tokio::test]
+    async fn a_capped_parent_is_priced_by_its_serving_entry_not_the_router() {
+        let mut pricing = cheap();
+        pricing.insert(
+            "serving/test".into(),
+            crate::domain::models::pricing::PricingConfig {
+                input_per_million: 0.0,
+                output_per_million: 1_000_000.0,
+                cache_creation_per_million: Some(0.0),
+                cache_read_per_million: Some(0.0),
+                reasoning_per_million: None,
+            },
+        );
+        // max_tokens 10: $10 at the entry's tariff, a hundred-thousandth of a cent at the model's.
+        let capped = capped(1.0, pricing, true);
+        let recorder = Arc::new(Recorder::default());
+        run_capped(&capped, &recorder).await;
+        assert_eq!(
+            capped.opened.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a request the serving entry's tariff does not fit was sent"
+        );
+        assert!(
+            held(&recorder.rows).is_empty(),
+            "a refused request wrote a row"
+        );
+    }
+
+    /// The peer block's authority is decided again after the cap has funded the request, and
+    /// nothing that can wait sits between that decision and the provider open.
+    #[tokio::test]
+    async fn a_peer_block_is_confirmed_after_funding_and_right_before_the_open() {
+        struct Hook(Events, std::sync::atomic::AtomicBool);
+        impl crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook for Hook {
+            fn step_began(&self) {}
+            fn step_ended(&self) {}
+            fn take(
+                &self,
+                _: bool,
+            ) -> Option<crate::infrastructure::runtime::tui_turn_lifecycle::ConversationInjection>
+            {
+                self.1
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    .then(|| {
+                        crate::infrastructure::runtime::tui_turn_lifecycle::ConversationInjection {
+                            id: 1,
+                            block: "peer block".into(),
+                            marker: "m".into(),
+                            own_results: false,
+                        }
+                    })
+            }
+            fn confirm(&self, _: u64) -> bool {
+                self.0.lock().push("confirmed");
+                true
+            }
+            fn staged(&self) -> bool {
+                true
+            }
+            fn unsent(&self, _: u64) {}
+            fn witness(&self, _: u64, _: crate::adapters::provider::request_evidence::Witness) {}
+            fn settled(&self, _: u64, _: crate::adapters::provider::request_evidence::Witness) {}
+        }
+        let capped = capped(100.0, cheap(), false);
+        let hook: Arc<
+            dyn crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook,
+        > = Arc::new(Hook(
+            capped.events.clone(),
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        let recorder = Arc::new(Recorder::default());
+        crate::infrastructure::runtime::tui_turn_lifecycle::CONVERSATION
+            .scope(hook, run_capped(&capped, &recorder))
+            .await;
+        assert_eq!(
+            *capped.events.lock(),
+            ["funded", "confirmed", "open"],
+            "the recheck of the block's authority must be the last thing before the open"
+        );
+    }
+
+    /// A capped parent whose stream's tail was cut off (the grace ran out with a snapshot in
+    /// hand) is not proved: its row carries the worst case, not the snapshot.
+    #[tokio::test]
+    async fn a_capped_parents_late_usage_leaves_the_worst_case_charged() {
+        let capped = capped(100.0, cheap(), false);
+        let recorder = Arc::new(Recorder::default());
+        let (fut, _rx) = turn(
+            Open::Late(
+                vec![usage_chunk(5, 1), text(), terminal(StopReason::EndTurn)],
+                Duration::from_secs(30),
+                usage_chunk(7, 3),
+            ),
+            false,
+            &recorder,
+            false,
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            DAILY_FUNDING.scope(capped.funding.clone(), fut),
+        )
+        .await
+        .expect("the turn settles");
+        let rows = held(&recorder.rows).clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, Some(UsageProvenance::Unknown));
+        assert_eq!(
+            rows[0].1, 10,
+            "the worst case (max_tokens), not the snapshot"
         );
     }
 

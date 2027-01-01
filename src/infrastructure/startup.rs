@@ -2998,6 +2998,7 @@ pub async fn run() -> Result<()> {
                     runner,
                     &app_config,
                     false,
+                    None,
                 );
             // Story 23.8: child attempts record spans through the same (stateless)
             // recorder the foreground turn uses, only when capture is on.

@@ -1203,6 +1203,7 @@ async fn review_daemon_interactive_turn_prompts_over_peer_context() {
         )),
         usage_ledger: Arc::new(rustain::adapters::noop::NoOpUsageLedger)
             as Arc<dyn UsageLedgerPort>,
+        daily: None,
         telemetry: rustain::infrastructure::telemetry::ActiveRatioWindow::new_in_memory(),
         plan_injector: Arc::new(
             rustain::domain::services::plan_mode_injector::DefaultPlanInjector::new(),
