@@ -2,25 +2,28 @@
 //! reserved against the daily spend cap.
 //!
 //! The daily cap (`[budget] daily_limit_usd`) is judged against the usage ledger: the rows of
-//! today, priced. Each attempt the daemon dispatches appends one row to that ledger. This module
-//! adds only what the ledger cannot say by itself: the attempts that are in flight. Each attempt
-//! *holds* its worst case (the same bound a per-child allowance reserves) from before the request
-//! is sent until its row is in the ledger, so the ledger's total plus the holds of every
-//! concurrent attempt can never pass the cap. It is not a second account: a hold is released
-//! only by the row that replaces it.
+//! today, priced. Each attempt a daemon dispatches appends one row to that ledger. This module
+//! adds only what the ledger cannot say by itself: the attempts that are in flight, of this daemon
+//! and of every other daemon that shares the data directory. Each attempt *holds* its worst case
+//! (the same bound a per-child allowance reserves) from before the request is sent until its row
+//! is in the ledger.
 //!
-//! An attempt whose usage was not proved is written with its worst case as the row's counters
-//! (provenance `unknown`), so the ledger itself keeps the reservation: unknown cost is never zero.
+//! The hold is a file. `usage-holds/<id>.json` holds the attempt's conservative row (its worst
+//! case as counters, provenance `unknown`) and its cost; it is fsynced before the request is sent
+//! and removed by the attempt's own row. Admission, under one advisory lock on the directory,
+//! sums today's ledger and every hold there, whoever made it, so the total can never pass the cap.
+//! A daemon keeps a second lock, on its own `<owner>.owner` file, for as long as it runs; a hold
+//! whose owner file can be locked belongs to a dead daemon and is turned into its conservative row
+//! by the next admission, unless the attempt's own row is already in the ledger. An attempt's row
+//! carries the hold's identity (its timestamp, provider entry and session, and the child it
+//! belongs to), so the two are never counted twice.
 //!
-//! Every hold is first made durable as an *intent*: a small file, named for the day it was made
-//! on, that holds the conservative row. The attempt's own row removes it. An intent that outlives
-//! its process (a failed append, a `SIGKILL` in flight) is reconciled by the next daemon's first
-//! admission: its conservative row is appended once (an identical row already present is not
-//! written again) and the file removed. An intent of a live process is never touched.
+//! Unknown cost is never zero: an attempt whose usage was not proved is written with its worst
+//! case as the counters.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::domain::models::AppConfig;
 use crate::domain::models::UsageProvenance;
@@ -38,8 +41,8 @@ pub enum DailyStop {
     Unpriced,
     /// Two provider entries serve the model and only a model-only tariff prices it.
     Ambiguous,
-    /// Today's spend cannot be established: an unreadable ledger, rows without a price, or a
-    /// hold that cannot be made durable.
+    /// Today's spend cannot be established: an unreadable ledger or holds directory, rows
+    /// without a price, or a hold that cannot be made durable.
     Unverifiable,
 }
 
@@ -57,36 +60,42 @@ impl DailyStop {
     }
 }
 
-/// The daily cap's reservations for one daemon. Shared by every attempt it dispatches.
+/// The daily cap's reservations of one daemon.
 pub struct DailyFunding {
     config: Arc<arc_swap::ArcSwap<AppConfig>>,
     ledger: Arc<dyn UsageLedgerPort>,
-    /// Where holds are made durable; `None` keeps them in memory only.
-    intents: Option<PathBuf>,
-    /// Serialises "read the ledger, then hold" and "write the row, then release": an admission
-    /// never sees a row and the hold it replaced at once, nor neither.
+    /// `usage-holds` of the data directory, shared by every daemon that uses it.
+    dir: PathBuf,
+    /// Orders this process's admissions and settlements (the directory lock orders processes).
     turn: tokio::sync::Mutex<()>,
-    /// Micro-dollars held for attempts whose row is not in the ledger yet.
-    held: AtomicU64,
+    /// This daemon's identity and its lifelong lock; made by the first admission.
+    owner: tokio::sync::OnceCell<Owner>,
+    /// The last timestamp given to a hold: each is unique, so a row can carry it as identity.
+    last_stamp: AtomicI64,
     seq: AtomicU64,
-    /// Whether the intents of dead processes were reconciled (under `turn`).
-    reconciled: std::sync::atomic::AtomicBool,
+}
+
+struct Owner {
+    token: String,
+    /// Held until the process ends: while it is, this daemon's holds are live.
+    _lock: std::fs::File,
 }
 
 /// One admitted attempt's hold. Dropping it keeps the hold (the attempt's cost is then
 /// unknown); only [`DailyGrant::release`] and a written row give it back.
-#[must_use = "a dropped grant keeps its hold for the life of the daemon"]
+#[must_use = "a dropped grant keeps its hold until the daemon ends"]
 pub struct DailyGrant {
     funding: Arc<DailyFunding>,
-    micros: u64,
     worst: TokenUsage,
-    intent: Option<PathBuf>,
+    path: PathBuf,
+    timestamp_ms: i64,
+    provider_id: String,
 }
 
 impl std::fmt::Debug for DailyGrant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DailyGrant")
-            .field("micros", &self.micros)
+            .field("path", &self.path)
             .finish_non_exhaustive()
     }
 }
@@ -94,80 +103,69 @@ impl std::fmt::Debug for DailyGrant {
 /// The durable form of a hold.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Intent {
-    pid: u32,
-    start: Option<u64>,
-    /// The conservative row, stamped at the moment of the hold: the day it is charged to.
+    owner: String,
+    micros: u64,
+    /// The conservative row. Its timestamp, provider entry, session and child are the attempt's
+    /// identity, carried by the row that replaces it.
     entry: UsageLedgerEntry,
 }
 
-/// Start time of `pid` in clock ticks since boot, where the platform says it.
-fn process_start(pid: u32) -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // Field 22; `comm` may hold spaces and parens, so count after the last ')'.
-        stat.rsplit_once(')')?
-            .1
-            .split_whitespace()
-            .nth(19)?
-            .parse()
-            .ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
-/// Whether the process that made `intent` still runs: its pid is alive and, where start times
-/// are known, is the same process. Our own intents are live.
-fn owner_is_live(intent: &Intent) -> bool {
-    if intent.pid == std::process::id() {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        // Signal 0 only probes: EPERM is another user's live process.
-        let alive = unsafe { libc::kill(intent.pid as libc::pid_t, 0) } == 0
-            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-        if !alive {
-            return false;
-        }
-        // A killed process not yet reaped still answers the probe.
-        #[cfg(target_os = "linux")]
-        if std::fs::read_to_string(format!("/proc/{}/stat", intent.pid))
-            .ok()
-            .and_then(|stat| {
-                stat.rsplit_once(')')
-                    .map(|(_, rest)| rest.trim_start().starts_with('Z'))
-            })
-            .unwrap_or(true)
-        {
-            return false;
-        }
-        match (intent.start, process_start(intent.pid)) {
-            (Some(made), Some(now)) => made == now,
-            _ => true,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-fn same_row(a: &UsageLedgerEntry, b: &UsageLedgerEntry) -> bool {
+/// Whether `a` and `b` are rows of one attempt: a hold's identity, whatever was counted.
+fn same_attempt(a: &UsageLedgerEntry, b: &UsageLedgerEntry) -> bool {
     a.timestamp_ms == b.timestamp_ms
         && a.session_id == b.session_id
         && a.provider_id == b.provider_id
-        && a.model == b.model
         && a.child == b.child
-        && a.usage.tokens_in == b.usage.tokens_in
-        && a.usage.tokens_out == b.usage.tokens_out
-        && a.usage.cache_creation_tokens == b.usage.cache_creation_tokens
-        && a.usage.cache_read_tokens == b.usage.cache_read_tokens
-        && a.usage.reasoning_tokens == b.usage.reasoning_tokens
+}
+
+#[cfg(unix)]
+mod flock {
+    use std::os::fd::AsRawFd as _;
+
+    pub(super) enum Taken {
+        Yes,
+        Busy,
+    }
+
+    /// Lock `file` for this open file description: the kernel drops it when the last descriptor
+    /// closes, so a dead process holds nothing.
+    pub(super) fn lock(file: &std::fs::File, wait: bool) -> std::io::Result<Taken> {
+        let how = if wait {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_EX | libc::LOCK_NB
+        };
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), how) } == 0 {
+                return Ok(Taken::Yes);
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => {}
+                Some(libc::EWOULDBLOCK) => return Ok(Taken::Busy),
+                _ => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod flock {
+    pub(super) enum Taken {
+        Yes,
+        Busy,
+    }
+    pub(super) fn lock(_: &std::fs::File, _: bool) -> std::io::Result<Taken> {
+        Err(std::io::Error::other("file locks need a unix host"))
+    }
+}
+
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
 }
 
 impl DailyFunding {
@@ -175,66 +173,134 @@ impl DailyFunding {
     pub fn new(
         config: Arc<arc_swap::ArcSwap<AppConfig>>,
         ledger: Arc<dyn UsageLedgerPort>,
-        intents: Option<PathBuf>,
+        dir: PathBuf,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
             ledger,
-            intents,
+            dir,
             turn: tokio::sync::Mutex::new(()),
-            held: AtomicU64::new(0),
+            owner: tokio::sync::OnceCell::new(),
+            last_stamp: AtomicI64::new(0),
             seq: AtomicU64::new(0),
-            reconciled: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    /// Micro-dollars held for attempts in flight or unsettled.
-    #[must_use]
-    pub fn held_micros(&self) -> u64 {
-        self.held.load(Ordering::SeqCst)
+    /// Micro-dollars held by every hold in the directory (tests).
+    /// Micro-dollars held by every hold in the directory (tests).
+    #[cfg(test)]
+    pub(crate) fn held_micros(&self) -> u64 {
+        std::fs::read_dir(&self.dir)
+            .map(|files| {
+                files
+                    .flatten()
+                    .filter(|file| file.path().extension().is_some_and(|ext| ext == "json"))
+                    .filter_map(|file| std::fs::read(file.path()).ok())
+                    .filter_map(|body| serde_json::from_slice::<Intent>(&body).ok())
+                    .map(|intent| intent.micros)
+                    .sum()
+            })
+            .unwrap_or(0)
     }
 
-    fn give_back(&self, micros: u64) {
-        let _ = self
-            .held
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
-                Some(held.saturating_sub(micros))
-            });
+    /// The advisory lock of the whole directory, waited for off the async threads.
+    async fn lock_dir(&self) -> Result<std::fs::File, ()> {
+        let dir = self.dir.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            let file = open_lock_file(&dir.join(".lock"))?;
+            flock::lock(&file, true)?;
+            Ok::<_, std::io::Error>(file)
+        })
+        .await
+        .map_err(|_| ())?
+        .map_err(|error| {
+            tracing::warn!(%error, "daily cap: the holds directory could not be locked");
+        })
     }
 
-    /// Append the conservative rows of intents whose process is gone, once each. Called with
-    /// `turn` held. An error leaves the files for the next try.
-    async fn reconcile(&self) -> Result<(), ()> {
-        let Some(dir) = &self.intents else {
-            return Ok(());
-        };
-        let mut files = match tokio::fs::read_dir(dir).await {
-            Ok(files) => files,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => {
-                tracing::warn!(%error, "daily cap: holds directory unreadable");
-                return Err(());
-            }
-        };
-        while let Ok(Some(file)) = files.next_entry().await {
+    /// This daemon's identity, with its lifelong lock taken on first use.
+    async fn owner(&self) -> Result<&Owner, ()> {
+        self.owner
+            .get_or_try_init(|| async {
+                let dir = self.dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    let token = random_token();
+                    let file = open_lock_file(&dir.join(format!("{token}.owner")))?;
+                    match flock::lock(&file, false)? {
+                        flock::Taken::Yes => Ok(Owner { token, _lock: file }),
+                        flock::Taken::Busy => Err(std::io::Error::other("owner lock is taken")),
+                    }
+                })
+                .await
+                .map_err(|_| ())?
+                .map_err(|error: std::io::Error| {
+                    tracing::warn!(%error, "daily cap: the daemon's own lock could not be taken");
+                })
+            })
+            .await
+    }
+
+    /// With the directory locked: turn the holds of dead daemons into their rows, and sum the
+    /// holds of live ones. An incomplete scan is an error, never a smaller sum.
+    async fn settle_the_dead_and_sum_the_living(&self, own: &str) -> Result<u64, ()> {
+        let mut files = tokio::fs::read_dir(&self.dir).await.map_err(|_| ())?;
+        let mut liveness: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        // Owner files this scan found unlocked: their daemons are gone.
+        let mut dead_files: Vec<(PathBuf, std::fs::File)> = Vec::new();
+        let mut holds: Vec<(PathBuf, Intent)> = Vec::new();
+        let mut owners: Vec<String> = Vec::new();
+        while let Some(file) = files.next_entry().await.map_err(|_| ())? {
             let path = file.path();
-            if path.extension().is_none_or(|ext| ext != "json") {
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("json") => {
+                    let body = tokio::fs::read(&path).await.map_err(|_| ())?;
+                    let intent: Intent = serde_json::from_slice(&body).map_err(|error| {
+                        tracing::warn!(%error, path = %path.display(), "daily cap: a hold is unreadable");
+                    })?;
+                    holds.push((path, intent));
+                }
+                Some("owner") => owners.push(
+                    path.file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+                _ => {}
+            }
+        }
+        for token in owners
+            .iter()
+            .map(String::as_str)
+            .chain(holds.iter().map(|(_, intent)| intent.owner.as_str()))
+        {
+            if token == own || liveness.contains_key(token) {
                 continue;
             }
-            let Ok(text) = tokio::fs::read_to_string(&path).await else {
-                return Err(());
-            };
-            let intent: Intent = match serde_json::from_str(&text) {
-                Ok(intent) => intent,
+            let path = self.dir.join(format!("{token}.owner"));
+            let live = match open_lock_file(&path) {
+                Ok(file) => match flock::lock(&file, false).map_err(|_| ())? {
+                    flock::Taken::Busy => true,
+                    flock::Taken::Yes => {
+                        dead_files.push((path, file));
+                        false
+                    }
+                },
                 Err(error) => {
-                    tracing::warn!(%error, path = %path.display(), "daily cap: a hold is unreadable");
+                    tracing::warn!(%error, "daily cap: an owner lock is unreadable");
                     return Err(());
                 }
             };
-            if owner_is_live(&intent) {
+            liveness.insert(token.to_owned(), live);
+        }
+        let mut live_micros = 0u64;
+        for (path, intent) in holds {
+            if intent.owner == own || liveness.get(&intent.owner).copied().unwrap_or(true) {
+                live_micros = live_micros.saturating_add(intent.micros);
                 continue;
             }
-            // Written already by an earlier, interrupted reconciliation: not written twice.
+            // Its daemon is gone. Its row may have been written before it died.
             let present = self
                 .ledger
                 .read_since(
@@ -246,7 +312,7 @@ impl DailyFunding {
                 .await
                 .map_err(|_| ())?
                 .iter()
-                .any(|row| same_row(row, &intent.entry));
+                .any(|row| same_attempt(row, &intent.entry));
             if !present {
                 self.ledger.append(intent.entry).await.map_err(|error| {
                     tracing::warn!(%error, "daily cap: a hold could not be written to the ledger");
@@ -254,25 +320,30 @@ impl DailyFunding {
             }
             tokio::fs::remove_file(&path).await.map_err(|_| ())?;
         }
-        Ok(())
+        for (path, file) in dead_files {
+            // Still locked by this scan, so no one else has taken it over.
+            let _ = tokio::fs::remove_file(&path).await;
+            drop(file);
+        }
+        Ok(live_micros)
     }
 
-    async fn write_intent(&self, entry: &UsageLedgerEntry) -> Result<Option<PathBuf>, ()> {
-        let Some(dir) = &self.intents else {
-            return Ok(None);
-        };
-        tokio::fs::create_dir_all(dir).await.map_err(|_| ())?;
-        let pid = std::process::id();
+    async fn write_hold(
+        &self,
+        owner: &str,
+        micros: u64,
+        entry: &UsageLedgerEntry,
+    ) -> Result<PathBuf, ()> {
         let name = format!(
-            "{}-{pid}-{}.json",
+            "{}-{}.json",
             entry.timestamp_ms,
             self.seq.fetch_add(1, Ordering::SeqCst)
         );
-        let path = dir.join(&name);
-        let temporary = dir.join(format!("{name}.tmp"));
+        let path = self.dir.join(&name);
+        let temporary = self.dir.join(format!("{name}.tmp"));
         let body = serde_json::to_vec(&Intent {
-            pid,
-            start: process_start(pid),
+            owner: owner.to_owned(),
+            micros,
             entry: entry.clone(),
         })
         .map_err(|_| ())?;
@@ -284,13 +355,16 @@ impl DailyFunding {
         }
         tokio::fs::rename(&temporary, &path).await.map_err(|_| ())?;
         // The rename is durable once the directory is.
-        if let Ok(directory) = tokio::fs::File::open(dir).await {
-            let _ = directory.sync_all().await;
-        }
-        Ok(Some(path))
+        tokio::fs::File::open(&self.dir)
+            .await
+            .map_err(|_| ())?
+            .sync_all()
+            .await
+            .map_err(|_| ())?;
+        Ok(path)
     }
 
-    /// Hold the worst case of one attempt shaped like `proto` (its route, session and
+    /// Hold the worst case of one attempt shaped like `proto` (its serving route, session and
     /// attribution): at most `input_ceiling` prompt tokens and `max_output` completion tokens.
     /// `Ok(None)`: no cap is set and nothing is held.
     ///
@@ -325,16 +399,16 @@ impl DailyFunding {
             worst_case_micros(rate, input_ceiling, max_output).ok_or(DailyStop::Unpriced)?;
         let worst = worst_case_usage(rate, input_ceiling, max_output);
 
+        let unverifiable = |()| DailyStop::Unverifiable;
         let _turn = self.turn.lock().await;
-        if !self.reconciled.load(Ordering::SeqCst) {
-            self.reconcile()
-                .await
-                .map_err(|()| DailyStop::Unverifiable)?;
-            self.reconciled.store(true, Ordering::SeqCst);
-        }
-        // The holds are read before the ledger: a row written in between is then counted twice
-        // for a moment (a refusal that is too early), never missed.
-        let held = self.held.load(Ordering::SeqCst);
+        let _dir = self.lock_dir().await.map_err(unverifiable)?;
+        let owner = self.owner().await.map_err(unverifiable)?;
+        // Holds first, then the ledger: a row written in between is counted twice for a moment
+        // (a refusal that is too early), never missed. Dead daemons' holds become rows here.
+        let held = self
+            .settle_the_dead_and_sum_the_living(&owner.token)
+            .await
+            .map_err(unverifiable)?;
         let entries = self
             .ledger
             .read_since(
@@ -362,60 +436,80 @@ impl DailyFunding {
         if !fits {
             return Err(DailyStop::Reached);
         }
-        let mut conservative = (*proto).clone();
-        conservative.timestamp_ms = chrono::Utc::now().timestamp_millis();
+        let mut conservative = *proto;
+        let now = chrono::Utc::now().timestamp_millis();
+        let before = self
+            .last_stamp
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+                Some(now.max(last + 1))
+            })
+            .unwrap_or(0);
+        conservative.timestamp_ms = now.max(before + 1);
         conservative.usage = TokenUsage {
-            parent_ctx: proto.usage.parent_ctx,
+            parent_ctx: conservative.usage.parent_ctx,
             ..worst.clone()
         };
         conservative.provenance = Some(UsageProvenance::Unknown);
         // Durable before it counts: a hold that cannot be made durable is no hold.
-        let intent = self
-            .write_intent(&conservative)
+        let path = self
+            .write_hold(&owner.token, micros, &conservative)
             .await
-            .map_err(|()| DailyStop::Unverifiable)?;
-        self.held.fetch_add(micros, Ordering::SeqCst);
+            .map_err(unverifiable)?;
         Ok(Some(DailyGrant {
             funding: Arc::clone(self),
-            micros,
             worst,
-            intent,
+            path,
+            timestamp_ms: conservative.timestamp_ms,
+            provider_id: conservative.provider_id,
         }))
     }
 }
 
+/// A fresh identity for one daemon's lifelong lock.
+fn random_token() -> String {
+    use rand_core::{OsRng, RngCore as _};
+    let mut bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 impl DailyGrant {
-    fn discard_intent(&self) {
-        if let Some(path) = &self.intent
-            && let Err(error) = std::fs::remove_file(path)
+    fn discard(&self) {
+        if let Err(error) = std::fs::remove_file(&self.path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(%error, "daily cap: a settled hold could not be removed");
         }
     }
 
-    /// The attempt was never sent: give the hold back and forget the intent.
+    /// The attempt was never sent: give the hold back.
     pub fn release(self) {
-        self.funding.give_back(self.micros);
-        self.discard_intent();
+        self.discard();
     }
 
-    /// The counters an attempt of unknown usage is written with: its worst case, so the row
+    /// The counters an attempt of unproved usage is written with: its worst case, so the row
     /// that replaces the hold costs what the hold did.
     #[must_use]
     pub fn worst_case_usage(&self) -> &TokenUsage {
         &self.worst
     }
 
-    /// Write the attempt's row with `append`, and only if it was written give the hold back and
-    /// forget the intent. Serialised with admissions, so none sees the row and the hold together
-    /// or neither.
+    /// Give `entry` the hold's identity. The attempt's row must be written through this, so the
+    /// row and the hold are one attempt to everyone who reads them.
+    pub fn stamp(&self, entry: &mut UsageLedgerEntry) {
+        entry.timestamp_ms = self.timestamp_ms;
+        entry.provider_id.clone_from(&self.provider_id);
+    }
+
+    /// Write the attempt's row with `append`, and only if it was written forget the hold.
+    /// Serialised with admissions, so none sees the row and the hold together or neither.
     pub async fn settle<E>(self, append: impl Future<Output = Result<(), E>>) -> Result<(), E> {
         let _turn = self.funding.turn.lock().await;
+        // Without the lock the worst case is a moment of double counting, never a lost hold.
+        let _dir = self.funding.lock_dir().await.ok();
         let written = append.await;
         if written.is_ok() {
-            self.funding.give_back(self.micros);
-            self.discard_intent();
+            self.discard();
         }
         written
     }
@@ -510,22 +604,18 @@ mod tests {
 
     /// `$1` per million input tokens, nothing else priced: a request of `n` input tokens holds
     /// `n` micro-dollars.
-    fn fund(
-        limit: Option<f64>,
-        rows: &Arc<Rows>,
-        intents: Option<&std::path::Path>,
-    ) -> Arc<DailyFunding> {
+    fn fund(limit: Option<f64>, rows: &Arc<Rows>, dir: &Path) -> Arc<DailyFunding> {
         let mut config = AppConfig::default();
         config.pricing = pricing("m", 1.0, 0.0, 0.0, Some(0.0));
         config.budget.daily_limit_usd = limit;
         DailyFunding::new(
             Arc::new(arc_swap::ArcSwap::from_pointee(config)),
             rows.clone(),
-            intents.map(std::path::Path::to_path_buf),
+            dir.to_path_buf(),
         )
     }
 
-    fn proto(model: &str) -> UsageLedgerEntry {
+    fn proto(model: &str) -> Box<UsageLedgerEntry> {
         let mut row = ledger_row(
             &UsageInfo {
                 input_tokens: 0,
@@ -538,58 +628,43 @@ mod tests {
             model,
         );
         row.timestamp_ms = chrono::Utc::now().timestamp_millis();
-        row
+        Box::new(row)
     }
 
     fn spent_row(micros: u32) -> UsageLedgerEntry {
-        let mut row = proto("m");
+        let mut row = *proto("m");
         row.usage.tokens_in = micros;
         row.provenance = Some(UsageProvenance::Observed);
         row
     }
 
-    fn intent_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    fn hold_files(dir: &Path) -> usize {
         std::fs::read_dir(dir)
             .map(|files| {
                 files
                     .flatten()
-                    .map(|file| file.path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-                    .collect()
+                    .filter(|file| file.path().extension().is_some_and(|ext| ext == "json"))
+                    .count()
             })
-            .unwrap_or_default()
-    }
-
-    /// The pid of a process that has ended and been reaped.
-    fn dead_pid() -> u32 {
-        let mut child = std::process::Command::new("true").spawn().expect("true");
-        let pid = child.id();
-        child.wait().expect("wait");
-        pid
-    }
-
-    /// Pretend the intent was made by the process `pid`: what a restart finds.
-    fn made_by(path: &std::path::Path, pid: u32) {
-        let mut intent: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        intent["pid"] = pid.into();
-        intent["start"] = serde_json::Value::Null;
-        std::fs::write(path, serde_json::to_vec(&intent).unwrap()).unwrap();
+            .unwrap_or(0)
     }
 
     #[tokio::test]
     async fn without_a_cap_nothing_is_held_and_an_unpriced_route_is_refused_under_one() {
         let rows = Arc::new(Rows::default());
+        let dir = tempfile::tempdir().unwrap();
+        let holds = dir.path().join("holds");
         assert!(
-            fund(None, &rows, None)
-                .admit(Box::new(proto("m")), 10, 10)
+            fund(None, &rows, &holds)
+                .admit(proto("m"), 10, 10)
                 .await
                 .unwrap()
                 .is_none()
         );
-        let capped = fund(Some(1.0), &rows, None);
+        assert!(!holds.exists(), "an uncapped daemon made a directory");
+        let capped = fund(Some(1.0), &rows, &holds);
         assert_eq!(
-            capped.admit(Box::new(proto("other")), 1, 1).await.err(),
+            capped.admit(proto("other"), 1, 1).await.err(),
             Some(DailyStop::Unpriced)
         );
         assert_eq!(capped.held_micros(), 0);
@@ -598,32 +673,28 @@ mod tests {
     #[tokio::test]
     async fn a_model_only_tariff_shared_by_two_entries_is_refused_before_the_first_send() {
         let rows = Arc::new(Rows::default());
-        let funding = {
-            let mut config = AppConfig::default();
-            config.pricing = pricing("m", 1.0, 0.0, 0.0, Some(0.0));
-            config.budget.daily_limit_usd = Some(1.0);
-            config.failover = FailoverConfig {
-                roles: Default::default(),
-                routes: vec![FailoverRouteConfig {
-                    provider: "p".into(),
-                    model: "m".into(),
-                    alternatives: vec![ModelTarget::new("q", "m")],
-                }],
-            };
-            let config = Arc::new(arc_swap::ArcSwap::from_pointee(config));
-            (
-                DailyFunding::new(config.clone(), rows.clone(), None),
-                config,
-            )
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.pricing = pricing("m", 1.0, 0.0, 0.0, Some(0.0));
+        config.budget.daily_limit_usd = Some(1.0);
+        config.failover = FailoverConfig {
+            roles: Default::default(),
+            routes: vec![FailoverRouteConfig {
+                provider: "p".into(),
+                model: "m".into(),
+                alternatives: vec![ModelTarget::new("q", "m")],
+            }],
         };
+        let config = Arc::new(arc_swap::ArcSwap::from_pointee(config));
+        let funding = DailyFunding::new(config.clone(), rows.clone(), dir.path().to_path_buf());
         assert_eq!(
-            funding.0.admit(Box::new(proto("m")), 1, 0).await.err(),
+            funding.admit(proto("m"), 1, 0).await.err(),
             Some(DailyStop::Ambiguous),
             "no row exists yet, and the route is already ambiguous"
         );
         // A tariff of the serving pair itself prices it.
-        let mut config = (**funding.1.load()).clone();
-        config.pricing.insert(
+        let mut with_pair = (**config.load()).clone();
+        with_pair.pricing.insert(
             "p/m".into(),
             PricingConfig {
                 input_per_million: 1.0,
@@ -633,15 +704,8 @@ mod tests {
                 reasoning_per_million: None,
             },
         );
-        funding.1.store(Arc::new(config));
-        assert!(
-            funding
-                .0
-                .admit(Box::new(proto("m")), 1, 0)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        config.store(Arc::new(with_pair));
+        assert!(funding.admit(proto("m"), 1, 0).await.unwrap().is_some());
     }
 
     /// The first admission's ledger read is held at the door while a second is scheduled: the
@@ -655,16 +719,17 @@ mod tests {
             Arc::new(tokio::sync::Notify::new()),
         );
         *rows.door.lock() = Some((entered.clone(), go.clone()));
+        let dir = tempfile::tempdir().unwrap();
         // 700_000 left: one of the two 400_000 holds fits.
-        let funding = fund(Some(1.0), &rows, None);
+        let funding = fund(Some(1.0), &rows, dir.path());
         let first = tokio::spawn({
             let funding = funding.clone();
-            async move { funding.admit(Box::new(proto("m")), 400_000, 0).await }
+            async move { funding.admit(proto("m"), 400_000, 0).await }
         });
         entered.notified().await;
         let second = tokio::spawn({
             let funding = funding.clone();
-            async move { funding.admit(Box::new(proto("m")), 400_000, 0).await }
+            async move { funding.admit(proto("m"), 400_000, 0).await }
         });
         for _ in 0..50 {
             tokio::task::yield_now().await;
@@ -693,10 +758,11 @@ mod tests {
         let rows = Arc::new(Rows::default());
         // $1.00 cap, $0.30 already spent: 700_000 micro-dollars left.
         rows.rows.lock().push(spent_row(300_000));
-        let funding = fund(Some(1.0), &rows, None);
+        let dir = tempfile::tempdir().unwrap();
+        let funding = fund(Some(1.0), &rows, dir.path());
         let attempts = (0..8).map(|_| {
             let funding = funding.clone();
-            tokio::spawn(async move { funding.admit(Box::new(proto("m")), 300_000, 0).await })
+            tokio::spawn(async move { funding.admit(proto("m"), 300_000, 0).await })
         });
         let mut admitted = 0;
         for attempt in attempts {
@@ -710,37 +776,65 @@ mod tests {
         assert_eq!(funding.held_micros(), 600_000);
     }
 
+    /// Two daemons, one data directory: each would see the whole remainder to itself if it only
+    /// counted its own holds.
+    #[tokio::test]
+    async fn daemons_sharing_a_data_directory_cannot_spend_the_same_remainder() {
+        let rows = Arc::new(Rows::default());
+        let dir = tempfile::tempdir().unwrap();
+        let a = fund(Some(1.0), &rows, dir.path());
+        let b = fund(Some(1.0), &rows, dir.path());
+        let held_by_a = a.admit(proto("m"), 800_000, 0).await.unwrap().unwrap();
+        assert_eq!(
+            b.admit(proto("m"), 800_000, 0).await.err(),
+            Some(DailyStop::Reached),
+            "the other daemon's live hold counts"
+        );
+        assert!(b.admit(proto("m"), 200_000, 0).await.unwrap().is_some());
+        // A's request ends; its row replaces its hold, and B sees that row instead.
+        let mut row = spent_row(500_000);
+        held_by_a.stamp(&mut row);
+        held_by_a
+            .settle(async { rows.append(row).await })
+            .await
+            .unwrap();
+        assert_eq!(
+            b.admit(proto("m"), 400_000, 0).await.err(),
+            Some(DailyStop::Reached),
+            "500k spent + B's own 200k held + 400k"
+        );
+        assert!(b.admit(proto("m"), 300_000, 0).await.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn a_hold_is_given_back_by_its_row_or_a_release_and_never_by_a_failed_write() {
         let rows = Arc::new(Rows::default());
         let dir = tempfile::tempdir().unwrap();
-        let funding = fund(Some(1.0), &rows, Some(dir.path()));
+        let funding = fund(Some(1.0), &rows, dir.path());
         let sent = funding
-            .admit(Box::new(proto("m")), 400_000, 0)
+            .admit(proto("m"), 400_000, 0)
             .await
             .unwrap()
             .unwrap();
         let unsent = funding
-            .admit(Box::new(proto("m")), 400_000, 0)
+            .admit(proto("m"), 400_000, 0)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(funding.held_micros(), 800_000);
-        assert_eq!(intent_files(dir.path()).len(), 2, "each hold is durable");
+        assert_eq!(hold_files(dir.path()), 2, "each hold is durable");
         // Never sent: nothing was spent, and nothing is owed.
         unsent.release();
         assert_eq!(funding.held_micros(), 400_000);
-        assert_eq!(intent_files(dir.path()).len(), 1);
-        // The row could not be written: the hold and its intent stay.
+        // The row could not be written: the hold stays.
         rows.fail.store(true, Ordering::SeqCst);
         let failed = sent.settle(async { rows.append(spent_row(1)).await }).await;
         assert!(failed.is_err());
         assert_eq!(funding.held_micros(), 400_000);
-        assert_eq!(intent_files(dir.path()).len(), 1);
         // Written: the row replaces the hold, once.
         rows.fail.store(false, Ordering::SeqCst);
         let again = funding
-            .admit(Box::new(proto("m")), 100_000, 0)
+            .admit(proto("m"), 100_000, 0)
             .await
             .unwrap()
             .unwrap();
@@ -749,122 +843,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(funding.held_micros(), 400_000);
-        assert_eq!(intent_files(dir.path()).len(), 1);
         assert_eq!(
-            funding.admit(Box::new(proto("m")), 600_000, 0).await.err(),
+            funding.admit(proto("m"), 600_000, 0).await.err(),
             Some(DailyStop::Reached),
             "90k spent + 400k still held + 600k does not fit"
         );
-        assert!(
-            funding
-                .admit(Box::new(proto("m")), 510_000, 0)
-                .await
-                .is_ok()
-        );
+        assert!(funding.admit(proto("m"), 510_000, 0).await.is_ok());
     }
 
-    /// An attempt whose row could not be written, or whose process was killed in flight, leaves
-    /// its durable hold; the next process appends its conservative row once and only then.
+    /// A daemon that ends with a hold (a failed append, a kill with the request in flight) is
+    /// found dead by its lock; its hold becomes its one conservative row on the next admission,
+    /// and a live daemon's is never touched.
     #[tokio::test]
-    async fn a_dead_processes_hold_becomes_one_conservative_row_and_a_live_ones_is_left() {
+    async fn a_dead_daemons_hold_becomes_one_conservative_row_and_a_live_ones_is_left() {
         let rows = Arc::new(Rows::default());
         let dir = tempfile::tempdir().unwrap();
-        let funding = fund(Some(1.0), &rows, Some(dir.path()));
-        let grant = funding
-            .admit(Box::new(proto("m")), 400_000, 0)
-            .await
-            .unwrap()
-            .unwrap();
-        rows.fail.store(true, Ordering::SeqCst);
-        assert!(
-            grant
-                .settle(async { rows.append(spent_row(1)).await })
-                .await
-                .is_err()
-        );
-        rows.fail.store(false, Ordering::SeqCst);
-        // Still the same process: it is live, its hold is its own.
-        let next = fund(Some(1.0), &rows, Some(dir.path()));
-        assert!(
-            next.admit(Box::new(proto("m")), 1, 0)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        let dead = fund(Some(1.0), &rows, dir.path());
+        let grant = dead.admit(proto("m"), 400_000, 0).await.unwrap().unwrap();
+        let live = fund(Some(1.0), &rows, dir.path());
+        assert!(live.admit(proto("m"), 1, 0).await.unwrap().is_some());
         assert!(rows.rows.lock().is_empty(), "a live hold was reconciled");
-        let files = intent_files(dir.path());
-        assert_eq!(files.len(), 2);
-        // A hold of a live foreign process is left alone too.
-        #[cfg(unix)]
-        {
-            for file in &files {
-                made_by(file, std::os::unix::process::parent_id());
-            }
-            let other = fund(Some(1.0), &rows, Some(dir.path()));
-            other.admit(Box::new(proto("m")), 1, 0).await.unwrap();
-            assert!(rows.rows.lock().is_empty());
-        }
-        // The restart: their owner is gone.
-        for file in &files {
-            made_by(file, dead_pid());
-        }
-        let restarted = fund(Some(1.0), &rows, Some(dir.path()));
-        // 400k (the failed attempt) + 1 (the first new hold's own intent) are owed; the
-        // admission's own new hold is this process's and stays.
+        // The first daemon ends (its lock goes with it); its grant was never settled.
+        drop(grant);
+        drop(dead);
         assert_eq!(
-            restarted
-                .admit(Box::new(proto("m")), 700_000, 0)
-                .await
-                .err(),
+            live.admit(proto("m"), 700_000, 0).await.err(),
             Some(DailyStop::Reached),
             "400_001 owed + 700_000 does not fit"
         );
-        assert_eq!(rows.rows.lock().len(), 2, "one conservative row each");
-        assert_eq!(rows.rows.lock()[0].usage.tokens_in, 400_000);
+        let written = rows.rows.lock().clone();
+        assert_eq!(written.len(), 1, "one conservative row");
+        assert_eq!(written[0].usage.tokens_in, 400_000);
+        assert_eq!(written[0].provenance, Some(UsageProvenance::Unknown));
+        // Idempotent: nothing more to write, and the dead daemon's files are gone.
+        live.admit(proto("m"), 1, 0).await.unwrap();
+        assert_eq!(rows.rows.lock().len(), 1);
         assert_eq!(
-            rows.rows.lock()[0].provenance,
-            Some(UsageProvenance::Unknown)
+            hold_files(dir.path()),
+            2,
+            "only the live daemon's own holds remain"
         );
+    }
+
+    /// The attempt's own row was written and its hold not yet removed when the daemon died: the
+    /// row carries the hold's identity, so reconciliation finds it and adds nothing.
+    #[tokio::test]
+    async fn a_settled_attempts_hold_never_adds_a_second_row() {
+        let rows = Arc::new(Rows::default());
+        let dir = tempfile::tempdir().unwrap();
+        let first = fund(Some(1.0), &rows, dir.path());
+        let grant = first.admit(proto("m"), 400_000, 0).await.unwrap().unwrap();
+        // Written as the ordinary path writes it: its own counters and settlement time.
+        let mut row = spent_row(123);
+        row.timestamp_ms += 5_000;
+        grant.stamp(&mut row);
+        rows.append(row).await.unwrap();
+        drop(grant);
+        drop(first);
+        let next = fund(Some(1.0), &rows, dir.path());
+        next.admit(proto("m"), 1, 0).await.unwrap();
         assert_eq!(
-            intent_files(dir.path()).len(),
+            rows.rows.lock().len(),
             1,
-            "only this process's own live hold remains"
+            "a settled attempt was counted twice"
         );
-        // Idempotent: a later process finds nothing to write.
-        let later = fund(Some(1.0), &rows, Some(dir.path()));
-        later.admit(Box::new(proto("m")), 1, 0).await.unwrap();
-        assert_eq!(rows.rows.lock().len(), 2);
+    }
+
+    /// A hold that cannot be read, or a directory that cannot be listed, is not a smaller sum.
+    #[tokio::test]
+    async fn an_unreadable_hold_refuses_every_admission_not_only_the_first() {
+        let rows = Arc::new(Rows::default());
+        let dir = tempfile::tempdir().unwrap();
+        let funding = fund(Some(1.0), &rows, dir.path());
+        assert!(funding.admit(proto("m"), 1, 0).await.unwrap().is_some());
+        std::fs::write(dir.path().join("torn.json"), b"{").unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                funding.admit(proto("m"), 1, 0).await.err(),
+                Some(DailyStop::Unverifiable)
+            );
+        }
     }
 
     #[tokio::test]
-    async fn a_reconciled_row_is_not_written_twice_when_an_earlier_reconciliation_was_cut_off() {
+    async fn every_hold_has_an_identity_of_its_own() {
         let rows = Arc::new(Rows::default());
         let dir = tempfile::tempdir().unwrap();
-        let funding = fund(Some(1.0), &rows, Some(dir.path()));
-        let grant = funding
-            .admit(Box::new(proto("m")), 400_000, 0)
-            .await
-            .unwrap()
-            .unwrap();
-        drop(grant);
-        let file = intent_files(dir.path()).remove(0);
-        made_by(&file, dead_pid());
-        // The row was appended before the process died, the file was not yet removed.
-        let intent: Intent = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        rows.rows.lock().push(intent.entry);
-        let restarted = fund(Some(1.0), &rows, Some(dir.path()));
-        restarted.admit(Box::new(proto("m")), 1, 0).await.unwrap();
-        assert_eq!(rows.rows.lock().len(), 1);
-        assert!(!file.exists());
+        let funding = fund(Some(1.0), &rows, dir.path());
+        let mut stamps = std::collections::BTreeSet::new();
+        for _ in 0..5 {
+            let grant = funding.admit(proto("m"), 1, 0).await.unwrap().unwrap();
+            let mut row = spent_row(1);
+            grant.stamp(&mut row);
+            assert!(
+                stamps.insert(row.timestamp_ms),
+                "a timestamp was given twice"
+            );
+        }
     }
 
     #[tokio::test]
     async fn a_day_already_at_the_cap_or_with_unpriced_rows_admits_nothing() {
         let rows = Arc::new(Rows::default());
         rows.rows.lock().push(spent_row(1_000_000));
-        let funding = fund(Some(1.0), &rows, None);
+        let dir = tempfile::tempdir().unwrap();
+        let funding = fund(Some(1.0), &rows, dir.path());
         assert_eq!(
-            funding.admit(Box::new(proto("m")), 0, 0).await.err(),
+            funding.admit(proto("m"), 0, 0).await.err(),
             Some(DailyStop::Reached)
         );
         let rows = Arc::new(Rows::default());
@@ -872,8 +957,8 @@ mod tests {
         unpriced.model = "mystery".into();
         rows.rows.lock().push(unpriced);
         assert_eq!(
-            fund(Some(1.0), &rows, None)
-                .admit(Box::new(proto("m")), 1, 0)
+            fund(Some(1.0), &rows, dir.path())
+                .admit(proto("m"), 1, 0)
                 .await
                 .err(),
             Some(DailyStop::Unverifiable)

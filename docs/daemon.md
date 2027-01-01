@@ -741,11 +741,18 @@ What starts a worker, and what does not:
   cap. A response counts as measured only when the provider's own terminal record arrived;
   a request whose usage was not proved (an interrupted turn, a cut connection, an error after a
   usage snapshot, a failed open) is written with its worst case as its counters, provenance
-  `unknown`, and keeps counting after a restart. Each hold is first made durable in
-  `usage-holds/` of the data directory, dated by the moment it was made; a hold whose row was
-  never written (a failed append, a daemon killed with the request in flight) is turned into
-  its one conservative row by the next daemon's first admission, on the day it was made. A
-  request that the operator revoked before it was sent gives everything back and writes no row.
+  `unknown`, and keeps counting after a restart. A hold is a file in `usage-holds/` of the data
+  directory, made durable before the request is sent; the request's own ledger row, which
+  carries the hold's identity (its timestamp, serving provider entry, session and child), is what
+  removes it. Admission, under one advisory lock on that directory, sums today's ledger and every
+  hold there, whichever daemon made it, so daemons that share a data directory share one cap. A
+  daemon holds a lock on its own owner file while it runs; a hold whose owner file can be locked
+  belongs to a dead daemon (a failed append, a kill with the request in flight) and is turned
+  into its one conservative row by the next admission, unless the attempt's own row is already
+  in the ledger. A hold or directory that cannot be read refuses the request. A parent request is
+  priced by the provider entry that serves it, never by the router in front of it, and a capped
+  turn never resends a request that may have been billed. A request that the operator revoked
+  before it was sent, or that the room refused, gives everything back and writes no row.
   A provider that adds framing above the estimate the hold uses (the one the per-worker
   allowance uses too) can bill a little more than was held. A daemon without a cap holds nothing
   and writes nothing.

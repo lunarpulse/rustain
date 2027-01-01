@@ -1695,14 +1695,20 @@ pub fn build_daemon_core(
                 let usage_ledger: Arc<dyn crate::domain::ports::UsageLedgerPort> =
                     Arc::new(crate::adapters::ledger::FileUsageLedger::new());
                 // Story 26.11: the daily cap's reservations, one for this daemon's own turns and
-                // its workers. Its holds are durable in the data directory, so a restart
-                // reconciles what a dead process left.
+                // its workers. Its holds are files in the data directory, shared with every
+                // daemon that uses it, so the cap holds across daemons and across a restart.
                 let daily = crate::infrastructure::subagent::DailyFunding::new(
                     config.clone(),
                     usage_ledger.clone(),
                     crate::infrastructure::paths::data_dir()
-                        .ok()
-                        .map(|dir| dir.join("usage-holds")),
+                        .map_err(
+                            |source| AdapterCompositionError::AdapterConstructionFailed {
+                                port: PortDimension::Session,
+                                name: "usage-holds".to_owned(),
+                                source: source.into(),
+                            },
+                        )?
+                        .join("usage-holds"),
                 );
                 let tools = build_tools(&tools_name, None, &ctx)?;
                 // Story 27.1: the opted-in daemon's one added read-only tool. The

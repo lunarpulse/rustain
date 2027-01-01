@@ -1549,6 +1549,16 @@ const PARENT_HOLD: u64 = 8_192_000;
 /// parent's continuation after the worker does not (`20_000 + 4_096_000 + 8_192_000 > cap`).
 const TIGHT_CAP: u64 = 8_200_000;
 
+/// The holds (not the lock files) the daemons of this data directory have made and not yet
+/// settled.
+fn hold_files(data: &Path) -> usize {
+    std::fs::read_dir(data.join("usage-holds")).map_or(0, |dir| {
+        dir.flatten()
+            .filter(|file| file.path().extension().is_some_and(|ext| ext == "json"))
+            .count()
+    })
+}
+
 /// Micro-dollars of output the ledger's rows record (the test model: 1000 per output token).
 fn ledger_output_micros(data: &Path) -> u64 {
     usage_rows(data)
@@ -1598,10 +1608,9 @@ async fn a_daily_capped_daemon_runs_a_worker_that_fits_and_charges_it_once() {
         30_000,
         "measured: 20 + 5 + 5 output tokens, not the holds"
     );
-    assert!(
-        std::fs::read_dir(fx.env.data_dir.join("usage-holds"))
-            .map_or(0, |dir| dir.flatten().count())
-            == 0,
+    assert_eq!(
+        hold_files(&fx.env.data_dir),
+        0,
         "every settled attempt's durable hold is gone"
     );
 }
@@ -1860,11 +1869,11 @@ async fn a_request_in_flight_when_the_daemon_is_killed_is_still_counted_after_th
             .all(|r| r["child"].is_null()),
         "the worker's row does not exist yet"
     );
-    let holds = std::fs::read_dir(fx.env.data_dir.join("usage-holds"))
-        .expect("the worker's hold is durable while its request is in flight")
-        .flatten()
-        .count();
-    assert_eq!(holds, 1);
+    assert_eq!(
+        hold_files(&fx.env.data_dir),
+        1,
+        "the worker's hold is durable while its request is in flight"
+    );
     drop(writer);
     let mut dead = fx.daemon.take().expect("daemon");
     dead.proc.child.kill().expect("kill the daemon");
@@ -1878,8 +1887,7 @@ async fn a_request_in_flight_when_the_daemon_is_killed_is_still_counted_after_th
     assert_eq!(worker_rows[0]["usage"]["tokensOut"].as_u64(), Some(4096));
     assert_eq!(worker_rows[0]["provenance"].as_str(), Some("unknown"));
     assert_eq!(
-        std::fs::read_dir(fx.env.data_dir.join("usage-holds"))
-            .map_or(0, |dir| dir.flatten().count()),
+        hold_files(&fx.env.data_dir),
         0,
         "the reconciled hold is gone"
     );
@@ -2093,17 +2101,19 @@ fn below(root: u32) -> std::collections::BTreeSet<u32> {
     found
 }
 
-/// Drive one delegation whose worker asks for a file tool, and record every process that
-/// appears below the daemon between the moment the launch was allowed and the worker's second
-/// request (held, so the worker is mid-run after its file call): a poller reads the daemon's
-/// child lists every millisecond for the whole interval, so a short-lived child is seen too (the
-/// sandbox's file helper lives as long as the daemon, so it is seen at the end in any case).
+/// Drive one delegation whose worker asks for a file tool, and list the processes seen below
+/// the daemon between the moment the launch was allowed and the worker's second request (held,
+/// so the worker is mid-run after its file call). This is a poll of the daemon's child lists
+/// every millisecond, not a trace of births: a child that starts and ends between two polls
+/// is missed. What it is sound for is the sandbox's file helper, which lives as long as its
+/// daemon and so is there at the last look; the control shows that it is seen.
 /// `narrowing` is the profile's `delegation` config. Returns the processes seen that were not
-/// there before, whether the file was written, and the tools the worker was offered.
+/// there before, whether the file was written, the tools the worker was offered, and whether
+/// its file-tool call was refused (an `is_error` result).
 async fn worker_file_call_spawns(
     narrowing: &str,
     approve_writes: bool,
-) -> (Vec<String>, bool, Vec<String>) {
+) -> (Vec<String>, bool, Vec<String>, bool) {
     let profile = profile_toml(PROFILE, "coding", None).replace(
         "adapter = \"composite\"",
         &format!("adapter = \"composite\"\nconfig = {{ delegation = {{ {narrowing} }} }}"),
@@ -2181,6 +2191,7 @@ async fn worker_file_call_spawns(
     let mut offered = tool_names(&requests[1]);
     offered.sort();
     let written = target.exists();
+    let refused = mentions(&requests[2], "\"is_error\":true");
     release.release();
     writer
         .pump(
@@ -2196,18 +2207,20 @@ async fn worker_file_call_spawns(
             .collect(),
         written,
         offered,
+        refused,
     )
 }
 
 /// AC9: a worker whose profile gives it no tool (`leaf_tools = "none"`, what `rustain try`
 /// writes for hq) is offered none, refuses a file tool the model asks for at dispatch, writes
-/// nothing, and starts no process. Every process that appears below the daemon is recorded
-/// across the whole interval by a poller of its child lists (not two snapshots), so a
-/// short-lived child is seen too. The control is the same flow with the file tools granted: it
-/// must be seen to start the sandbox's helper (where the host enforces the workspace at all).
+/// nothing, and no process is seen below the daemon (a poll, see `worker_file_call_spawns`).
+/// The control is the same flow with the file tools granted: it must be seen to start the
+/// sandbox's helper (where the host enforces the workspace at all).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_with_no_tools_is_offered_none_and_starts_no_process() {
-    let (started, written, offered) = worker_file_call_spawns("leaf_tools = \"none\"", false).await;
+    let (started, written, offered, refused) =
+        worker_file_call_spawns("leaf_tools = \"none\"", false).await;
+    assert!(refused, "the file tool was not refused at dispatch");
     assert!(
         offered.is_empty(),
         "the worker was offered tools: {offered:?}"
@@ -2221,7 +2234,7 @@ async fn a_worker_with_no_tools_is_offered_none_and_starts_no_process() {
         "a_worker_with_no_tools_is_offered_none_and_starts_no_process",
         rustain::adapters::sandbox::landlock::MIN_ABI,
     ) {
-        let (started, written, offered) =
+        let (started, written, offered, _) =
             worker_file_call_spawns("leaf_tools = [\"Read\", \"Write\", \"Edit\"]", true).await;
         assert_eq!(
             offered,

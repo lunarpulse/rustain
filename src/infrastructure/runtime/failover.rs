@@ -949,14 +949,16 @@ impl AttemptReceipt {
             span
         });
         let mut entry = self.entry();
-        if entry.provenance != Some(UsageProvenance::Observed)
-            && let Some(grant) = &self.daily
-        {
-            // Unknown usage is never free: under the daily cap the row carries the worst case.
-            entry.usage = TokenUsage {
-                parent_ctx: self.parent_ctx,
-                ..grant.worst_case_usage().clone()
-            };
+        if let Some(grant) = &self.daily {
+            // The row is the hold's attempt, and says so: it carries the hold's identity.
+            grant.stamp(&mut entry);
+            if entry.provenance != Some(UsageProvenance::Observed) {
+                // Unknown usage is never free: under the daily cap the row carries the worst case.
+                entry.usage = TokenUsage {
+                    parent_ctx: self.parent_ctx,
+                    ..grant.worst_case_usage().clone()
+                };
+            }
         }
         // The allowance is settled with the row: measured counters when proved,
         // else the whole reservation (unknown usage is never free).
@@ -2773,8 +2775,10 @@ mod turn_tests {
         Arc<Kept>,
         Arc<crate::infrastructure::subagent::DailyFunding>,
         Arc<ChildSpend>,
+        tempfile::TempDir,
     ) {
         use crate::infrastructure::subagent::{ChildBudgetPolicy, DailyFunding};
+        let holds = tempfile::tempdir().unwrap();
         let ledger = Arc::new(Kept::default());
         let mut config = crate::domain::models::AppConfig::default();
         config.pricing = std::collections::HashMap::from([("a/m".to_string(), priced(100.0))]);
@@ -2782,7 +2786,7 @@ mod turn_tests {
         let funding = DailyFunding::new(
             Arc::new(arc_swap::ArcSwap::from_pointee(config.clone())),
             ledger.clone(),
-            None,
+            holds.path().to_path_buf(),
         );
         let policy = ChildBudgetPolicy::measure_only(config.pricing.clone())
             .with_daily(Some(funding.clone()));
@@ -2804,7 +2808,7 @@ mod turn_tests {
             true,
         )
         .with_child("kid", Some(spend.clone()));
-        (routing, ledger, funding, spend)
+        (routing, ledger, funding, spend, holds)
     }
 
     fn small_options() -> CompletionOptions {
@@ -2861,7 +2865,7 @@ mod turn_tests {
         ];
         for (chunks, interrupt, expected) in cases {
             let script = Script::new("a", vec![answer()]);
-            let (mut routing, ledger, funding, _) = capped_child(script);
+            let (mut routing, ledger, funding, _, _holds) = capped_child(script);
             let (events, _rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
             let mut options = small_options();
             let (_stream, mut receipt) = routing
@@ -2898,7 +2902,7 @@ mod turn_tests {
     #[tokio::test]
     async fn a_revoked_unsent_request_releases_everything_and_writes_no_row() {
         let script = Script::new("a", vec![answer()]);
-        let (mut routing, ledger, funding, spend) = capped_child(script.clone());
+        let (mut routing, ledger, funding, spend, _holds) = capped_child(script.clone());
         routing.dispatch_gate = Some(Arc::new(|| false));
         let (events, _rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
         let mut options = small_options();

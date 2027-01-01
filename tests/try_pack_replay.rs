@@ -425,7 +425,8 @@ mod replay {
         // below it: the only process a worker's file tool starts is the sandbox's file helper,
         // which lives as long as its daemon, so a look now would see it. The worker holds no
         // tool. (The daemon test `a_worker_with_no_tools_is_offered_none_and_starts_no_process`
-        // records every process below the daemon over the worker's whole interval, with a control.)
+        // polls the daemon's children over the worker's whole interval, with a control; neither
+        // is a trace of births.)
         // srv is not asked: its own agent's file use may start the sandbox's file helper.
         let (hq_daemon, below_hq) = daemon_children(&before, "hq");
         assert!(
