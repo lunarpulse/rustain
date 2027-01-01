@@ -740,38 +740,41 @@ impl LocalTurnDriver {
 
         // Plan mode reminder injection (Story 6-0d AC2/AC8)
         let mut told_plan_file = None;
-        if security.current_mode() == PermissionMode::Plan {
-            if let Some(ref plan_path) = state.plan_file_path {
-                let existing_plan = if plan_injector.reentry_pending() {
-                    crate::adapters::plan_manager::read_existing_plan(plan_path).await
-                } else {
-                    None
-                };
-                if let Some(reminder) =
-                    plan_injector.pre_turn(conversation, plan_path, existing_plan.as_deref())
+        if security.current_mode() == PermissionMode::Plan
+            && let Some(ref plan_path) = state.plan_file_path
+        {
+            let existing_plan = if plan_injector.reentry_pending() {
+                crate::adapters::plan_manager::read_existing_plan(plan_path).await
+            } else {
+                None
+            };
+            if let Some(reminder) =
+                plan_injector.pre_turn(conversation, plan_path, existing_plan.as_deref())
+            {
+                if let Some(first_user_msg) =
+                    messages.iter_mut().find(|m| m.role == MessageRole::User)
                 {
-                    if let Some(first_user_msg) =
-                        messages.iter_mut().find(|m| m.role == MessageRole::User)
-                    {
-                        decorations.push(Decoration::FirstUserPrefix(reminder.clone()));
-                        first_user_msg.context_prefix =
-                            Some(crate::domain::services::compaction::compose_context_prefix(
-                                first_user_msg.context_prefix.take(),
-                                reminder,
-                            ));
-                    }
-                    let assistant_turns = conversation
-                        .messages
-                        .iter()
-                        .filter(|message| !message.is_ephemeral_display())
-                        .filter(|m| m.role == MessageRole::Assistant)
-                        .count() as u32;
-                    state.pending_plan_reminder_at_turn = Some(assistant_turns);
-                } else {
-                    state.pending_plan_reminder_at_turn = None;
+                    decorations.push(Decoration::FirstUserPrefix(reminder.clone()));
+                    first_user_msg.context_prefix =
+                        Some(crate::domain::services::compaction::compose_context_prefix(
+                            first_user_msg.context_prefix.take(),
+                            reminder,
+                        ));
                 }
-                told_plan_file = plan_injector.told(&conversation.id);
+                let assistant_turns = conversation
+                    .messages
+                    .iter()
+                    .filter(|message| !message.is_ephemeral_display())
+                    .filter(|m| m.role == MessageRole::Assistant)
+                    .count() as u32;
+                state.pending_plan_reminder_at_turn = Some(assistant_turns);
+            } else {
+                state.pending_plan_reminder_at_turn = None;
             }
+            told_plan_file = plan_injector.told(&conversation.id);
+        } else {
+            // Outside Plan mode, or the turn of an approved plan, whose mode change is still queued.
+            plan_injector.forget(&conversation.id);
         }
 
         // Attach images to the last user message in the API request

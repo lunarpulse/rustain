@@ -5025,13 +5025,12 @@ pub async fn run(
                         crate::adapters::tui::decision_queue::raise_plan_approval(&mut state, crate::adapters::tui::decision_queue::PlanApprovalPayload { conversation_id, plan_path, contents, summary });
                         state.needs_redraw = true;
                     }
-                    AppEvent::PlanApprovalResolved { conversation_id: origin, plan_path: shown, outcome } => {
+                    AppEvent::PlanApprovalResolved { conversation_id: origin, plan_path, outcome } => {
                         state.needs_redraw = true;
                         if !crate::adapters::tui::decision_queue::plan_approval_applies(&origin, &conversation.id, tab_manager.active_tab().read_only) {
                             // The tab in front is not the approval's writable origin (it changed after the
                             // answer): nothing mutates or submits here; the approval returns to its own tab.
-                            if let Some(tab) = tab_manager.find_by_conversation_mut(&origin) {
-                                let plan_path = app_state.plan_manager.answered_plan(shown, &mut tab.session_meta);
+                            if tab_manager.find_by_conversation(&origin).is_some() {
                                 let contents = tokio::fs::read_to_string(&plan_path).await.unwrap_or_default();
                                 crate::adapters::tui::decision_queue::raise_plan_approval(&mut state, crate::adapters::tui::decision_queue::PlanApprovalPayload { conversation_id: origin, plan_path, contents, summary: "Plan ready for review.".to_string() });
                             }
@@ -5039,7 +5038,6 @@ pub async fn run(
                         match outcome {
                             crate::domain::models::PlanApprovalOutcome::ApproveNormal => {
                                 let _ = app_state.event_bus.emit_domain(AppEvent::SetPermissionMode(PermissionMode::Normal));
-                                let plan_path = app_state.plan_manager.answered_plan(shown, &mut tab_manager.active_tab_mut().session_meta);
                                 let synthetic_msg = crate::domain::models::ChatMessage {
                                     id: crate::domain::models::generate_conversation_id(),
                                     role: crate::domain::models::MessageRole::User,
@@ -5067,7 +5065,6 @@ pub async fn run(
                             }
                             crate::domain::models::PlanApprovalOutcome::ApproveAutoEdit => {
                                 let _ = app_state.event_bus.emit_domain(AppEvent::SetPermissionMode(PermissionMode::AutoEdit));
-                                let plan_path = app_state.plan_manager.answered_plan(shown, &mut tab_manager.active_tab_mut().session_meta);
                                 let synthetic_msg = crate::domain::models::ChatMessage {
                                     id: crate::domain::models::generate_conversation_id(),
                                     role: crate::domain::models::MessageRole::User,

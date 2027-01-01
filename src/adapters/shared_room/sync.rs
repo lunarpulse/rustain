@@ -1538,11 +1538,29 @@ fn handover_for(store: &RoomStore, me: &PeerId, peer: &PeerId) -> Vec<Vec<Object
         let seq = stated.entry(key).or_insert(head.seq);
         *seq = (*seq).max(head.seq);
     }
+    if stated
+        .get(&ending.feed_key())
+        .is_some_and(|seq| ending.entry().seq <= *seq)
+    {
+        return Vec::new();
+    }
+    push_pages(store, ending, |entry| {
+        stated
+            .get(&entry.feed_key())
+            .is_some_and(|seq| entry.entry().seq <= *seq)
+    })
+}
+
+/// `ending` and the causes of it that `held` says the receiver lacks (the genesis is always
+/// held), in causal order and in pushes of one page each: every cause before its effect, so
+/// none waits for another.
+pub(super) fn push_pages(
+    store: &RoomStore,
+    ending: &super::object::VerifiedEntry,
+    held: impl Fn(&super::object::VerifiedEntry) -> bool,
+) -> Vec<Vec<ObjectBytes>> {
     let held_by_peer = |entry: &super::object::VerifiedEntry| {
-        entry.hash() == store.genesis().hash()
-            || stated
-                .get(&entry.feed_key())
-                .is_some_and(|seq| entry.entry().seq <= *seq)
+        entry.hash() == store.genesis().hash() || held(entry)
     };
     // Post-order walk of the causes the member lacks: each entry after everything it rests on.
     let mut order: Vec<&super::object::VerifiedEntry> = Vec::new();
@@ -1563,12 +1581,6 @@ fn handover_for(store: &RoomStore, me: &PeerId, peer: &PeerId) -> Vec<Vec<Object
                 stack.push((held, false));
             }
         }
-    }
-    if stated
-        .get(&ending.feed_key())
-        .is_some_and(|seq| ending.entry().seq <= *seq)
-    {
-        return Vec::new();
     }
     let mut pushes: Vec<Vec<ObjectBytes>> = Vec::new();
     let mut page: Vec<ObjectBytes> = Vec::new();
@@ -1658,7 +1670,7 @@ pub(super) fn plan(
 }
 
 /// The rooms in this host's data directory. A directory that is no room's name is skipped.
-fn stored_rooms(host: &RoomHost) -> Vec<RoomId> {
+pub(super) fn stored_rooms(host: &RoomHost) -> Vec<RoomId> {
     let Ok(rooms) = std::fs::read_dir(host.data_dir().join(ROOMS_DIR)) else {
         return Vec::new();
     };

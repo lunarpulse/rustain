@@ -134,6 +134,7 @@ async fn ac2_injector_turn_5_sparse_reminder() {
     let tmp = tempfile::tempdir().unwrap();
     let plan_file = tmp.path().join("plan.md");
     let injector = DefaultPlanInjector::new();
+    injector.pre_turn(&make_conv(0), &plan_file, None);
     let conv = make_conv(5);
     let reminder = injector.pre_turn(&conv, &plan_file, None);
     assert!(reminder.is_some());
@@ -147,6 +148,7 @@ async fn ac2_injector_turn_3_no_reminder() {
     let tmp = tempfile::tempdir().unwrap();
     let plan_file = tmp.path().join("plan.md");
     let injector = DefaultPlanInjector::new();
+    injector.pre_turn(&make_conv(0), &plan_file, None);
     let conv = make_conv(3);
     let reminder = injector.pre_turn(&conv, &plan_file, None);
     assert!(reminder.is_none());
@@ -261,12 +263,12 @@ fn plan_tools(
 }
 
 /// Call `exit_plan_mode` as the scheduler does for a turn of `conversation` whose model was
-/// told to write `plan_file`; returns the request's conversation, plan path, text and summary.
-async fn exit_plan_mode(
+/// told to write `plan_file`; returns what the model is told and the request the host got.
+async fn call_exit_plan_mode(
     root: &std::path::Path,
     conversation: &str,
     plan_file: Option<&std::path::Path>,
-) -> (String, std::path::PathBuf, String, String) {
+) -> (String, Option<rustain::domain::events::AppEvent>) {
     let (adapter, mut events) = plan_tools(root);
     // The adapter's shared context belongs to whichever turn set it last.
     adapter
@@ -299,9 +301,19 @@ async fn exit_plan_mode(
         )
         .await
         .unwrap();
-    assert_eq!(result.content, "Plan sent for user approval.");
     assert!(!result.is_error, "no error is shown: {}", result.content);
-    match events.try_recv().expect("PlanApprovalRequested is sent") {
+    (result.content, events.try_recv().ok())
+}
+
+/// The conversation, plan path, text and summary of the approval a turn given `plan_file` asks for.
+async fn exit_plan_mode(
+    root: &std::path::Path,
+    conversation: &str,
+    plan_file: &std::path::Path,
+) -> (String, std::path::PathBuf, String, String) {
+    let (told, event) = call_exit_plan_mode(root, conversation, Some(plan_file)).await;
+    assert_eq!(told, "Plan sent for user approval.");
+    match event.expect("PlanApprovalRequested is sent") {
         rustain::domain::events::AppEvent::PlanApprovalRequested {
             conversation_id,
             plan_path,
@@ -325,7 +337,7 @@ async fn ac3_exit_plan_mode_sends_the_plan_its_turn_was_given() {
     for name in ["a", "b"] {
         let plan = tmp.path().join(format!("{name}.md"));
         assert_eq!(
-            exit_plan_mode(tmp.path(), &format!("tab-{name}"), Some(&plan)).await,
+            exit_plan_mode(tmp.path(), &format!("tab-{name}"), &plan).await,
             (
                 format!("tab-{name}"),
                 plan,
@@ -337,11 +349,11 @@ async fn ac3_exit_plan_mode_sends_the_plan_its_turn_was_given() {
 }
 
 #[tokio::test]
-async fn a_call_whose_turn_was_given_no_plan_carries_none() {
+async fn a_call_whose_turn_was_given_no_plan_asks_for_no_approval() {
     let tmp = tempfile::tempdir().unwrap();
-    let (_, plan_path, contents, _) = exit_plan_mode(tmp.path(), "child", None).await;
-    assert_eq!(plan_path, std::path::PathBuf::new());
-    assert_eq!(contents, "");
+    let (told, event) = call_exit_plan_mode(tmp.path(), "child", None).await;
+    assert!(event.is_none(), "{event:?}");
+    assert!(told.contains("Nothing was sent for approval"), "{told}");
 }
 
 // ── AC4: PlanApprovalCard widget ────────────────────────────────────────────
@@ -648,7 +660,7 @@ fn ac9_approval_triggers_next_turn_automatically() {
 /// The plan text of the approval request when the turn was given `plan_path`.
 async fn approval_contents_for(plan_path: &std::path::Path) -> String {
     let root = tempfile::tempdir().unwrap();
-    exit_plan_mode(root.path(), "c", Some(plan_path)).await.2
+    exit_plan_mode(root.path(), "c", plan_path).await.2
 }
 
 #[tokio::test]
