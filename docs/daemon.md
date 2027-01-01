@@ -710,11 +710,12 @@ What starts a worker, and what does not:
   A profile may narrow the worker
   further with `[tools.config.delegation] leaf_tools = ["Read", "Write", "Edit"]`: the worker
   then holds exactly those tools, advertised and enforced at dispatch, and a call outside the
-  list is refused as an unavailable tool. The list only narrows, and a daemon whose
-  `delegation` table has another key or whose list is empty, blank or not a list of names does
-  not start. `[tools.config.delegation] enabled = false` offers no `task` at all and starts
-  nothing. `rustain try` writes both for its actors (hq may delegate, srv may not) so the one
-  worker its replay allows can run no command and start no process the model chooses
+  list is refused as an unavailable tool. `leaf_tools = "none"` gives the worker no tool at all
+  (an empty list is refused, never read as that). The list only narrows, and a daemon whose
+  `delegation` table has another key or whose list is empty, blank or not a list of names (or
+  the word `none`) does not start. `[tools.config.delegation] enabled = false` offers no `task` at all and starts
+  nothing. `rustain try` writes both for its actors (hq may delegate, srv may not; hq's worker holds
+  no tool) so the one worker its replay allows runs no command and starts no process
   (`docs/try-it-pack.md`).
 - **The worker's calls are the writer's.** A call of the worker that needs approval raises the
   ordinary exact-input permission card to the writer, with the worker named as its source. No
@@ -729,8 +730,32 @@ What starts a worker, and what does not:
   `[subagents]` allowances (`child_token_limit`, `child_cost_limit_micros`, `child_time_limit_secs`),
   the live-worker caps and the delegation authority apply as in the terminal. An unpriced
   attempt under a cost cap is refused before it is sent. A configured daily spend cap
-  (`[budget] daily_limit_usd`) refuses every launch in words: a worker's spend cannot be
-  reserved against it, so budgeted delegation under a daily cap is not offered.
+  (`[budget] daily_limit_usd`) holds every provider request the daemon makes, its own turns'
+  (the first request and each continuation) and its workers', on one path: before the request is
+  sent it holds its worst case (the prompt ceiling and the request's output maximum at the
+  route's highest applicable rate) against what the usage ledger already shows for today plus
+  every other request in flight. A request that does not fit, whose model has no price (or only a
+  model-only tariff that several provider entries share), or when today's spend cannot be
+  verified, is refused before it is sent, with no ledger row. The hold is given back only by the
+  request's own ledger row, so the day's ledger total plus all concurrent holds never passes the
+  cap. A response counts as measured only when the provider's own terminal record arrived;
+  a request whose usage was not proved (an interrupted turn, a cut connection, an error after a
+  usage snapshot, a failed open) is written with its worst case as its counters, provenance
+  `unknown`, and keeps counting after a restart. A hold is a file in `usage-holds/` of the data
+  directory, made durable before the request is sent; the request's own ledger row, which
+  carries the hold's identity (its timestamp, serving provider entry, session and child), is what
+  removes it. Admission, under one advisory lock on that directory, sums today's ledger and every
+  hold there, whichever daemon made it, so daemons that share a data directory share one cap. A
+  daemon holds a lock on its own owner file while it runs; a hold whose owner file can be locked
+  belongs to a dead daemon (a failed append, a kill with the request in flight) and is turned
+  into its one conservative row by the next admission, unless the attempt's own row is already
+  in the ledger. A hold or directory that cannot be read refuses the request. A parent request is
+  priced by the provider entry that serves it, never by the router in front of it, and a capped
+  turn never resends a request that may have been billed. A request that the operator revoked
+  before it was sent, or that the room refused, gives everything back and writes no row.
+  A provider that adds framing above the estimate the hold uses (the one the per-worker
+  allowance uses too) can bill a little more than was held. A daemon without a cap holds nothing
+  and writes nothing.
 - **The worker's answer is the writer's.** A turn in which a worker answered is private to the
   attached writer as a whole: the answer may quote what the operator told the worker, and the
   parent's continuation may reflect it. A read-only mirror, a peer or a share link is sent

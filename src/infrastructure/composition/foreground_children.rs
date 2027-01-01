@@ -134,13 +134,15 @@ pub fn with_configured_limits(
     runner: InProcessSubagentRunner,
     config: &AppConfig,
     measure_always: bool,
+    daily: Option<Arc<crate::infrastructure::subagent::DailyFunding>>,
 ) -> (InProcessSubagentRunner, bool) {
     let budget = ChildBudgetPolicy::new(
         config.subagents.child_token_limit,
         config.subagents.child_cost_limit_micros,
         config.pricing.clone(),
     )
-    .or_else(|| measure_always.then(|| ChildBudgetPolicy::measure_only(config.pricing.clone())));
+    .or_else(|| measure_always.then(|| ChildBudgetPolicy::measure_only(config.pricing.clone())))
+    .map(|policy| policy.with_daily(daily));
     let accounted = budget.is_some();
     let runner = match budget {
         Some(policy) => runner.with_child_budget(policy),

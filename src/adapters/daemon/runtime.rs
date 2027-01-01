@@ -375,6 +375,9 @@ pub struct DaemonTurnRuntime {
     pub storage: Arc<dyn StoragePort>,
     pub fs_storage: Arc<FileSystemStorage>,
     pub usage_ledger: Arc<dyn UsageLedgerPort>,
+    /// Story 26.11: the daily spend cap's reservations, shared with the daemon's workers. Used
+    /// only while `[budget] daily_limit_usd` is set.
+    pub daily: Option<Arc<crate::infrastructure::subagent::DailyFunding>>,
     pub telemetry: Arc<ActiveRatioWindow>,
     pub plan_injector: Arc<DefaultPlanInjector>,
     pub approval: Arc<ApprovalRuntime>,
@@ -1035,6 +1038,9 @@ impl DaemonTurnRuntime {
         let usage_ledger = self.usage_ledger.clone();
         let failover = config.failover.clone();
         let limited_daily = config.budget.daily_limit_usd.is_some();
+        // Story 26.11: a capped daemon holds every provider request of its own turns against
+        // the cap, as it does its workers' (one accounting path, one ledger row per attempt).
+        let daily = self.daily.clone().filter(|_| limited_daily);
         // Story 23.2b (2br): the operator's hooks run only for an attended operator turn (a writer
         // typing into the daemon's terminal conversation). Channel, cron, peer and A2A turns are
         // unattended and run none, whatever is registered.
@@ -1162,6 +1168,12 @@ impl DaemonTurnRuntime {
                 }
             };
             let run = crate::infrastructure::runtime::room_dispatch::scoped(room_scope, run);
+            // Boxed: the turn's future is large, and a by-value wrapper would be copied on the
+            // stack of the task that polls it.
+            let run: futures::future::BoxFuture<'static, ()> = match daily {
+                Some(funding) => Box::pin(turn::DAILY_FUNDING.scope(funding, run)),
+                None => Box::pin(run),
+            };
             match steering {
                 Some(mailbox) => {
                     crate::infrastructure::runtime::tui_turn_lifecycle::STEERING
@@ -1297,6 +1309,7 @@ mod tests {
                 workspace.clone(),
             )),
             usage_ledger: Arc::new(NoOpUsageLedger),
+            daily: None,
             telemetry: ActiveRatioWindow::new_in_memory(),
             plan_injector: Arc::new(DefaultPlanInjector::new()),
             approval,

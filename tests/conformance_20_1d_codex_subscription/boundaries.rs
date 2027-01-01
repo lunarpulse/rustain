@@ -1284,6 +1284,7 @@ fn daemon_runtime(
         ..Default::default()
     };
     DaemonTurnRuntime {
+        daily: None,
         hooks: None,
         recipient_context: Arc::new(RecipientContextState::default()),
         provider,

@@ -431,6 +431,7 @@ async fn k6_daemon_turn_carries_no_catalog_even_with_skills_on_disk() {
     );
     let scheduler = ToolScheduler::new(security.clone(), tools.clone(), approval.clone(), 16);
     let runtime = DaemonTurnRuntime {
+        daily: None,
         recipient_context: Arc::new(Default::default()),
         provider: provider.clone(),
         app_config: Arc::new(ArcSwap::from_pointee(

@@ -1694,6 +1694,22 @@ pub fn build_daemon_core(
                 // One ledger for the parent's turns and every child's attempts.
                 let usage_ledger: Arc<dyn crate::domain::ports::UsageLedgerPort> =
                     Arc::new(crate::adapters::ledger::FileUsageLedger::new());
+                // Story 26.11: the daily cap's reservations, one for this daemon's own turns and
+                // its workers. Its holds are files in the data directory, shared with every
+                // daemon that uses it, so the cap holds across daemons and across a restart.
+                let daily = crate::infrastructure::subagent::DailyFunding::new(
+                    config.clone(),
+                    usage_ledger.clone(),
+                    crate::infrastructure::paths::data_dir()
+                        .map_err(
+                            |source| AdapterCompositionError::AdapterConstructionFailed {
+                                port: PortDimension::Session,
+                                name: "usage-holds".to_owned(),
+                                source: source.into(),
+                            },
+                        )?
+                        .join("usage-holds"),
+                );
                 let tools = build_tools(&tools_name, None, &ctx)?;
                 // Story 27.1: the opted-in daemon's one added read-only tool. The
                 // wrapper forwards `as_any`, so the composite downcasts below and
@@ -1819,6 +1835,7 @@ pub fn build_daemon_core(
                         event_capacity: raw_capacity,
                         sandbox_policy: ctx.sandbox_policy.clone(),
                         ledger: usage_ledger.clone(),
+                        daily: daily.clone(),
                         config: config.clone(),
                         // Landlock (or another enforcing backend) is what confines a command's
                         // children; under the no-op sandbox the worker has no command tool.
@@ -1854,6 +1871,7 @@ pub fn build_daemon_core(
                     storage: storage.clone(),
                     fs_storage: fs_storage.clone(),
                     usage_ledger,
+                    daily: Some(daily),
                     telemetry: crate::infrastructure::telemetry::ActiveRatioWindow::new_in_memory(),
                     plan_injector: Arc::new(
                         crate::domain::services::plan_mode_injector::DefaultPlanInjector::new(),

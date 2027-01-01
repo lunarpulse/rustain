@@ -415,7 +415,14 @@ fn config_text(a_url: &str, b_url: &str, failover: bool, daily: bool) -> String 
         ));
     }
     if daily {
+        // A capped daemon holds every request's worst case against the cap before sending it, so
+        // the models must be priced: an unpriced one is refused before it is sent.
         text.push_str("[budget]\ndaily_limit_usd = 100.0\n");
+        for model in [MODEL_A, MODEL_B] {
+            text.push_str(&format!(
+                "[pricing.{model:?}]\ninput_per_million = 1.0\noutput_per_million = 1.0\n"
+            ));
+        }
     }
     text
 }
