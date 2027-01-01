@@ -3179,7 +3179,7 @@ async fn a_signed_lifetime_is_capped_by_the_receiver_tamper_evident_and_never_re
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_submission_refused_as_expired_during_consent_cannot_be_taken_by_presenting_it_again() {
     tokio::time::timeout(BOUND, async {
-        let mut slow = Spec::new(2, "hq", 1);
+        let (clock, mut slow) = receiver_on_a_hand_clock("allow");
         slow.consent = Consent::gated(VerifiedPeerConsent::Accept);
         let consent = slow.consent.clone();
         let (hq, srv) = rig(Spec::new(1, "srv", 2), slow).await;
@@ -3190,21 +3190,22 @@ async fn a_submission_refused_as_expired_during_consent_cannot_be_taken_by_prese
             Vec::new(),
             "m-spent",
             "Steer",
-            serde_json::json!(1),
+            serde_json::json!(60_000),
         )
         .await;
 
         let presenting = present(&hq, frame.clone());
         let answering = async {
-            // The card opens (or, if the millisecond ran out first, never does); the writer
-            // then answers it after the item's one millisecond has certainly passed.
-            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            // Structural: the card must open (the test fails if it never does), and only
+            // then does the receiver's clock pass the item's horizon, with the card open.
+            tokio::time::timeout(Duration::from_secs(10), async {
                 while consent.calls() == 0 {
                     tokio::task::yield_now().await;
                 }
             })
-            .await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            .await
+            .expect("the consent card opened");
+            clock.fetch_add(60_001, Ordering::SeqCst);
             consent.answer_card();
         };
         let (reply, ()) = tokio::join!(presenting, answering);

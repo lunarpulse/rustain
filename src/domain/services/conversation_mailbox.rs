@@ -946,9 +946,6 @@ impl ConversationMailbox {
         if !self.open || item.destination().incarnation != self.incarnation {
             return IngestOutcome::Refused(RefusalReason::StaleIncarnation);
         }
-        if now_ms >= valid_until_ms {
-            return IngestOutcome::Refused(RefusalReason::Expired);
-        }
         let key = key_of(&item);
         self.quota.note_seen(&key.principal, now_ms);
         let digest = item.digest();
@@ -967,6 +964,11 @@ impl ConversationMailbox {
             } else {
                 IngestOutcome::Refused(RefusalReason::ConflictingReuse)
             };
+        }
+        // Already past its horizon on arrival: refused, and the id is fenced like any other
+        // decided one. Asked after the prior lookup, so a repeat still gets its own answer.
+        if now_ms >= valid_until_ms {
+            return self.refuse_new(&item, digest, RefusalReason::Expired, valid_until_ms);
         }
         if self.tombs.len() >= self.limits.max_tombstones {
             // Safe expiry is uncertain: reject new work rather than forget an id.

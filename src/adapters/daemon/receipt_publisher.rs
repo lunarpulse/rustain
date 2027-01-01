@@ -1270,19 +1270,18 @@ mod tests {
 
             clock.store(deadline, Ordering::SeqCst);
             tokio::time::advance(Duration::from_millis(1)).await;
-            let mut expired = None;
-            for _ in 0..5_000 {
-                if let Ok((to, note)) = told.try_recv() {
+            // The decision fences on a blocking worker, which keeps the paused clock from
+            // running ahead: await the publisher's own send instead of polling for it.
+            let (to, note) = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let (to, note) = told.recv().await.expect("the publisher is alive");
                     if note.receipt == DeliveryReceipt::Refused(RefusalReason::Expired) {
-                        expired = Some((to, note));
-                        break;
+                        return (to, note);
                     }
-                    continue;
                 }
-                std::thread::sleep(Duration::from_millis(1));
-                tokio::task::yield_now().await;
-            }
-            let (to, note) = expired.expect("the sender is told it expired");
+            })
+            .await
+            .expect("the sender is told it expired");
             assert_eq!(
                 to,
                 Recipient::Paired {

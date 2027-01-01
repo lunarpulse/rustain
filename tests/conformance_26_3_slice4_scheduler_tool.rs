@@ -1208,7 +1208,11 @@ async fn consent_that_outlasts_the_signed_validity_admits_nothing() {
         admission,
         Admission::Decided(IngestOutcome::Refused(RefusalReason::Expired))
     );
-    assert_eq!(receipt(&rx, &key(1, "late")), None);
+    assert_eq!(
+        receipt(&rx, &key(1, "late")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Expired)),
+        "its id is fenced as decided"
+    );
     assert!(rx.with_mailbox(|mailbox| {
         mailbox
             .activate(Boundary::Idle, 6_000, false)
