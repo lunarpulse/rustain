@@ -465,11 +465,40 @@ fn past<'a>(store: &'a RoomStore, target: &EntryHash) -> Vec<&'a VerifiedEntry> 
 
 /// The entry the record voids `join` by, when the fold names one: what the invitee's own copy,
 /// which holds the join's past and nothing after it, cannot see.
+///
+/// A join lost to the room's capacity (`RoomFull`, `TooManyMemberships`) has no such entry: the
+/// fold names none, because what voids it is every join that came before it. The entry this
+/// host signed to say so (`refused`, AD-2805, D-183) stands in for it: it cites every head this
+/// host held when it was written, so its causal past holds the joins that filled the room, and
+/// the invitee's own fold, given that past, finds the same verdict.
 fn invalidator(store: &RoomStore, join: &EntryHash) -> Option<EntryHash> {
     match store.projected().status(join)? {
-        EntryStatus::Void(found) => found.by,
+        EntryStatus::Void(found) => found
+            .by
+            .or_else(|| capacity_lost(found.reason).then(|| capacity_refusal(store, join))?),
         EntryStatus::Valid => None,
     }
+}
+
+fn capacity_lost(reason: VoidReason) -> bool {
+    matches!(
+        reason,
+        VoidReason::RoomFull | VoidReason::TooManyMemberships
+    )
+}
+
+/// The `refused` entry the author of `join` signed for it, whether or not the fold counts it.
+fn capacity_refusal(store: &RoomStore, join: &EntryHash) -> Option<EntryHash> {
+    let author = store.set().get(join)?.entry().author.clone();
+    store
+        .set()
+        .iter()
+        .filter(|entry| entry.entry().kind == Kind::Refused && entry.entry().author == author)
+        .find(|entry| {
+            RefusedBody::from_value(&entry.entry().body)
+                .is_ok_and(|body| body.target == *join && body.reason == RefusalReason::RoomFull)
+        })
+        .map(|entry| entry.hash())
 }
 
 /// The invite of a join `local` wrote for `invitee` that the record voids by a named entry, if
@@ -505,6 +534,8 @@ struct Seen {
     /// This host is a current member of it.
     member: bool,
     voided: Vec<Voided>,
+    /// Joins this host wrote that the room's capacity voided and that it has not said so for.
+    unrefused: Vec<EntryHash>,
     version: u16,
 }
 
@@ -513,6 +544,7 @@ fn seen(store: &RoomStore, me: &PeerId) -> Seen {
         authored: false,
         member: store.projected().current_member(me).is_some(),
         voided: Vec::new(),
+        unrefused: Vec::new(),
         version: store.projection().version(),
     };
     for entry in store.set().iter() {
@@ -523,6 +555,13 @@ fn seen(store: &RoomStore, me: &PeerId) -> Seen {
             continue;
         };
         found.authored = true;
+        if let Some(EntryStatus::Void(lost)) = store.projected().status(&entry.hash())
+            && lost.by.is_none()
+            && capacity_lost(lost.reason)
+            && capacity_refusal(store, &entry.hash()).is_none()
+        {
+            found.unrefused.push(entry.hash());
+        }
         if let Some(by) = invalidator(store, &entry.hash()) {
             found.voided.push(Voided {
                 join: entry.hash(),
@@ -2675,6 +2714,32 @@ impl RoomJoin {
         pending.all || !pending.rooms.is_empty()
     }
 
+    /// Sign `refused(room_full)` for each of `joins`, the joins this host wrote and the room's
+    /// capacity voided, once: a join already said so for is skipped, so a restart or a second
+    /// review writes nothing. `true` when an entry was written.
+    fn say_capacity_lost(&self, room: &RoomId, joins: &[EntryHash]) -> bool {
+        let wall = self.wall_ms();
+        let written = self.host.with_room_mut(room, |store| {
+            let mut wrote = false;
+            for join in joins {
+                if capacity_refusal(store, join).is_some() {
+                    continue;
+                }
+                match self.record_refusal(store, join, RefusalReason::RoomFull, wall) {
+                    Ok(()) => wrote = true,
+                    // This host's copy no longer lets it write (it was removed): the join is
+                    // found void by the record all the same, and nothing more can be said.
+                    Err(StoreError::Stale) => return Err(StoreError::Stale),
+                    Err(error) => {
+                        tracing::debug!(%error, "shared room: capacity refusal not written")
+                    }
+                }
+            }
+            Ok(wrote)
+        });
+        written.unwrap_or(false)
+    }
+
     /// A join this host wrote is in `room`: its record is looked at from now on, and once now,
     /// since the room may have changed before it was registered.
     fn watch_authored(&self, room: &RoomId) {
@@ -2719,9 +2784,15 @@ impl RoomJoin {
         // Rooms whose duties could not be written down: looked at again when a slot frees.
         let mut blocked: Vec<RoomId> = Vec::new();
         for room in rooms {
-            let Ok(found) = self.host.read_room(&room, |store| seen(store, &me)) else {
+            let Ok(mut found) = self.host.read_room(&room, |store| seen(store, &me)) else {
                 continue;
             };
+            if !found.unrefused.is_empty() && self.say_capacity_lost(&room, &found.unrefused) {
+                let Ok(again) = self.host.read_room(&room, |store| seen(store, &me)) else {
+                    continue;
+                };
+                found = again;
+            }
             if found.authored {
                 self.interest.lock().authored.insert(room);
             }

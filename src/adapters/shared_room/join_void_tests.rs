@@ -12,10 +12,10 @@
 
 use serde_json::json;
 
-use super::super::super::authority_tests::{Room3, coop_body};
+use super::super::super::authority_tests::{Room3, admit as admit_fixture, coop_body, descriptor3};
 use super::super::super::fold::{Role, Void};
 use super::super::super::invites::{BookFile, MAX_HANDS};
-use super::super::super::tests::{remove_body, text};
+use super::super::super::tests::{invite_body, join_body, remove_body, text};
 use super::*;
 
 struct Rig {
@@ -1056,4 +1056,375 @@ async fn a_retry_in_flight_keeps_no_deadline_for_the_loop() {
     gate.notify_one();
     mina.join.settled().await;
     assert_eq!(hand_of(mina, &join), Some(VoidHand::Taken));
+}
+
+// ── D-183: a join lost to the room's capacity ────────────────────────────────────────────────
+
+/// Kira admits `who` as one more member: the invite and the join, signed by her host.
+fn fill(kira: &Node, room: &RoomId, terms: &Terms, who: &AgentSigner) {
+    let invite = write(kira, room, Kind::Invite, invite_body(who, terms));
+    let accepted = sign_acceptance(
+        who,
+        3,
+        UnsignedAcceptance {
+            invite: invite.hash(),
+            terms_digest: terms.digest(),
+            descriptor: descriptor3("Filler"),
+        },
+    )
+    .expect("the acceptance signs");
+    write(kira, room, Kind::Join, join_body(&accepted));
+}
+
+fn capacity_lost_by(node: &Node, room: &RoomId, join: &EntryHash) -> bool {
+    matches!(
+        status(node, room, join),
+        Some(EntryStatus::Void(Void {
+            reason: VoidReason::RoomFull,
+            by: None
+        }))
+    )
+}
+
+fn refusals_of(node: &Node, room: &RoomId, join: &EntryHash) -> usize {
+    node.entries(room, Kind::Refused)
+        .into_iter()
+        .filter(|entry| entry.entry().author == node.peer)
+        .filter(|entry| {
+            RefusedBody::from_value(&entry.entry().body).is_ok_and(|body| body.target == *join)
+        })
+        .count()
+}
+
+struct Race {
+    rig: Rig,
+    lena: Node,
+    mina_lost: bool,
+    by_mina: EntryHash,
+    by_joon: EntryHash,
+    mina_join: EntryHash,
+    joon_join: EntryHash,
+}
+
+impl Race {
+    fn loser(&self) -> &Node {
+        if self.mina_lost {
+            &self.rig.mina
+        } else {
+            &self.rig.joon
+        }
+    }
+
+    fn loser_invitee(&self) -> &Node {
+        if self.mina_lost {
+            &self.rig.pearl
+        } else {
+            &self.lena
+        }
+    }
+
+    fn loser_join(&self) -> EntryHash {
+        if self.mina_lost {
+            self.mina_join
+        } else {
+            self.joon_join
+        }
+    }
+
+    fn loser_invite(&self) -> EntryHash {
+        if self.mina_lost {
+            self.by_mina
+        } else {
+            self.by_joon
+        }
+    }
+
+    fn winner(&self) -> &Node {
+        if self.mina_lost {
+            &self.rig.joon
+        } else {
+            &self.rig.mina
+        }
+    }
+
+    fn winner_invitee(&self) -> &Node {
+        if self.mina_lost {
+            &self.lena
+        } else {
+            &self.rig.pearl
+        }
+    }
+
+    fn winner_invite(&self) -> EntryHash {
+        if self.mina_lost {
+            self.by_joon
+        } else {
+            self.by_mina
+        }
+    }
+}
+
+/// Fifteen of sixteen places are taken; two co-operators, cut off from each other, each admit
+/// their own invitee into the last one, and then meet: the room's order admits one of the two.
+async fn capacity_race() -> Race {
+    let rig = rig().await;
+    let (kira, mina, joon, pearl, room) = (&rig.kira, &rig.mina, &rig.joon, &rig.pearl, rig.room);
+    let lena = Node::new(&rig.net, 5);
+    pair_all(&[kira, mina, joon, pearl, &lena]);
+    let terms = kira
+        .host
+        .read_room(&room, |store| store.projected().terms().0.clone())
+        .expect("held");
+    for seed in 0..12u8 {
+        fill(kira, &room, &terms, &signer(40 + seed));
+    }
+    write(kira, &room, Kind::CoopAppoint, coop_body(&joon.peer));
+    exchange(&[kira, mina, joon]).await;
+    for host in [kira, mina, joon] {
+        assert_eq!(host.members(&room).len(), 15, "premise: fifteen of sixteen");
+    }
+    assert_eq!(role_of(joon, &room, &joon.peer), Some(Role::CoOperator));
+
+    // Each is cut off from the other while it admits: neither is told of the other's join.
+    rig.net.take_down(&joon.peer);
+    let by_mina = mina.offer(&room, pearl).await;
+    settle(&[mina, pearl]).await;
+    pearl
+        .join
+        .accept(&by_mina, "session-pearl", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[mina, pearl]).await;
+    rig.net.bring_up(&joon.peer);
+    rig.net.take_down(&mina.peer);
+    let by_joon = joon.offer(&room, &lena).await;
+    settle(&[joon, &lena]).await;
+    lena.join
+        .accept(&by_joon, "session-lena", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[joon, &lena]).await;
+    rig.net.bring_up(&mina.peer);
+    assert_eq!(pearl.received_state(&by_mina), ReceivedState::Joined);
+    assert_eq!(lena.received_state(&by_joon), ReceivedState::Joined);
+    let mina_join = join_by(mina, &room, mina);
+    let joon_join = join_by(joon, &room, joon);
+
+    exchange(&[kira, mina, joon]).await;
+    let mina_lost = capacity_lost_by(kira, &room, &mina_join);
+    let joon_lost = capacity_lost_by(kira, &room, &joon_join);
+    assert!(
+        mina_lost ^ joon_lost,
+        "one place was left: one join loses it"
+    );
+    Race {
+        rig,
+        lena,
+        mina_lost,
+        by_mina,
+        by_joon,
+        mina_join,
+        joon_join,
+    }
+}
+
+/// D-183: the host of the join that lost says so in the record, once, and hands that entry with
+/// its past to its invitee, whose own copy then finds the same verdict.
+#[tokio::test]
+async fn the_invitee_who_lost_the_last_place_is_handed_the_evidence_and_the_winner_stays() {
+    let race = capacity_race().await;
+    let room = race.rig.room;
+    let (loser, loser_invitee, loser_join) =
+        (race.loser(), race.loser_invitee(), race.loser_join());
+    let (winner, winner_invitee) = (race.winner(), race.winner_invitee());
+    for host in [&race.rig.kira, &race.rig.mina, &race.rig.joon] {
+        assert!(capacity_lost_by(host, &room, &loser_join));
+    }
+    assert!(
+        is_current(loser_invitee, &room, &loser_invitee.peer),
+        "the baseline of the defect: the loser's copy shows it joined"
+    );
+    assert_eq!(refusals_of(loser, &room, &loser_join), 0);
+
+    review(loser).await;
+    assert_eq!(refusals_of(loser, &room, &loser_join), 1);
+    assert_eq!(hand_of(loser, &loser_join), Some(VoidHand::Taken));
+    review(loser_invitee).await;
+    assert!(!is_current(loser_invitee, &room, &loser_invitee.peer));
+    assert_eq!(
+        loser_invitee.received_state(&race.loser_invite()),
+        ReceivedState::Refused(InviteRefusal::RoomFull)
+    );
+
+    // Control: the winner is untouched, owes nothing and stays joined.
+    review(winner).await;
+    review(winner_invitee).await;
+    assert!(hands(winner).is_empty());
+    assert!(is_current(winner_invitee, &room, &winner_invitee.peer));
+    assert_eq!(
+        winner_invitee.received_state(&race.winner_invite()),
+        ReceivedState::Joined
+    );
+    for host in [&race.rig.kira, &race.rig.mina, &race.rig.joon] {
+        assert!(is_current(host, &room, &winner_invitee.peer));
+    }
+
+    // Once: more reviews write nothing more.
+    review(loser).await;
+    review(loser).await;
+    assert_eq!(refusals_of(loser, &room, &loser_join), 1);
+}
+
+/// D-183: a restart between the record and the hand-over writes the refusal no second time.
+#[tokio::test]
+async fn a_restart_and_a_second_review_write_the_capacity_refusal_once() {
+    let mut race = capacity_race().await;
+    let room = race.rig.room;
+    let loser_join = race.loser_join();
+    // The host is down for the hand-over: the refusal is written, the duty stays owed.
+    race.rig.net.take_down(&race.loser_invitee().peer);
+    review(race.loser()).await;
+    assert_eq!(refusals_of(race.loser(), &room, &loser_join), 1);
+    assert_eq!(hand_of(race.loser(), &loser_join), Some(VoidHand::Owed));
+    if race.mina_lost {
+        race.rig.mina.restart();
+    } else {
+        race.rig.joon.restart();
+    }
+    race.rig.net.bring_up(&race.loser_invitee().peer);
+    review(race.loser()).await;
+    review(race.loser()).await;
+    assert_eq!(refusals_of(race.loser(), &room, &loser_join), 1);
+    assert_eq!(hand_of(race.loser(), &loser_join), Some(VoidHand::Taken));
+    review(race.loser_invitee()).await;
+    assert!(!is_current(
+        race.loser_invitee(),
+        &room,
+        &race.loser_invitee().peer
+    ));
+}
+
+/// D-183 for `TooManyMemberships`: the evidence is the memberships the room had over its life,
+/// the ones that ended included. They are in the past of the refusal (the creator's head is
+/// always cited), and a copy holding that past finds the same verdict.
+#[test]
+fn the_evidence_of_a_lost_last_membership_is_in_the_past_of_the_refusal() {
+    use super::super::super::fold::fold;
+    use super::super::super::object::RefusedBody;
+    use super::super::super::profile::MAX_MEMBERSHIPS;
+    let mut proved = false;
+    for at in 100u64..124 {
+        let mut room = Room3::new();
+        let mut entries: Vec<VerifiedEntry> = Vec::new();
+        let mina_signer = signer(2);
+        let (mut mina, mina_invite, mina_join) = room.admit(&mina_signer, "Mina");
+        entries.extend([mina_invite, mina_join]);
+        // Sixty-one members come and go: with the creator and Mina, sixty-three memberships.
+        for seed in 0..(MAX_MEMBERSHIPS as u8 - 3) {
+            let who = signer(20 + seed);
+            let (mut chain, invite, join) = room.admit(&who, "Member");
+            let leave = chain.push(&[], Kind::Leave, json!({}));
+            let note = room.kira.say(&[&leave], "noted");
+            entries.extend([invite, join, leave, note]);
+        }
+        let appoint = room.kira.appoint(&[], &mina.peer());
+        let terms = room.terms.clone();
+        let (a, b) = (signer(150), signer(151));
+        let (invite_a, join_a) = admit_fixture(&terms, &mut room.kira, &[], &a, "A");
+        let invite_b = mina.push(&[&appoint], Kind::Invite, invite_body(&b, &terms));
+        let accepted = sign_acceptance(
+            &b,
+            3,
+            UnsignedAcceptance {
+                invite: invite_b.hash(),
+                terms_digest: terms.digest(),
+                descriptor: descriptor3("B"),
+            },
+        )
+        .expect("the acceptance signs");
+        let join_b = mina.build_at(at, &[], Kind::Join, join_body(&accepted));
+        entries.extend([appoint, invite_a, join_a, invite_b.clone(), join_b.clone()]);
+
+        // Mina's own copy: everything she holds, and the join that lost.
+        let dir = tempfile::tempdir().expect("tempdir");
+        RoomStore::create(dir.path(), "session-a", &room.genesis).expect("room creates");
+        let mut store = RoomStore::open_verified(dir.path(), &room.room()).expect("room opens");
+        for entry in &entries {
+            store.ingest(entry.clone()).expect("ingests");
+        }
+        let lost = matches!(
+            store.projected().status(&join_b.hash()),
+            Some(EntryStatus::Void(Void {
+                reason: VoidReason::TooManyMemberships,
+                by: None
+            }))
+        );
+        if !lost {
+            continue;
+        }
+        assert_eq!(
+            invalidator(&store, &join_b.hash()),
+            None,
+            "nothing is named yet"
+        );
+        let refused = store
+            .append_local(
+                &mina_signer,
+                Draft {
+                    actor: Actor::Operator,
+                    at_ms: 9,
+                    kind: Kind::Refused,
+                    body: RefusedBody {
+                        target: join_b.hash(),
+                        reason: RefusalReason::RoomFull,
+                    }
+                    .to_value()
+                    .expect("encodes"),
+                },
+            )
+            .expect("the refusal is written");
+        assert_eq!(invalidator(&store, &join_b.hash()), Some(refused.hash()));
+
+        // What the invitee holds once handed it: its own proof, and the pages of the hand-over.
+        let mut scratch = VerifiedSet::new(&room.genesis).expect("a room");
+        let mut held: Vec<VerifiedEntry> =
+            past(&store, &join_b.hash()).into_iter().cloned().collect();
+        held.push(join_b.clone());
+        let (_, pages) = void_pushes(&store, &join_b.hash()).expect("the join is void");
+        for object in pages.iter().flatten() {
+            held.push(verify_entry(object.as_bytes()).expect("an entry"));
+        }
+        assert!(held.iter().any(|entry| entry.hash() == refused.hash()));
+        for entry in held {
+            scratch.insert(entry).expect("one room");
+        }
+        let projection = fold(&scratch, Profile::for_genesis(3).expect("v3"));
+        assert_eq!(
+            projection.status(&join_b.hash()),
+            Some(EntryStatus::Void(Void {
+                reason: VoidReason::TooManyMemberships,
+                by: None
+            })),
+            "the invitee's own fold gives the same verdict"
+        );
+        proved = true;
+        break;
+    }
+    assert!(proved, "some clock made Mina's join the one that loses");
+}
+
+/// D-183, the writing host removed by the creator before it wrote the refusal: its own copy no
+/// longer lets it sign anything, so no refusal and no duty come of it. This is the stopped case
+/// (the invitee stays joined on its own copy); the test pins that nothing false is written.
+#[tokio::test]
+async fn a_loser_host_the_creator_removed_cannot_write_the_refusal_and_writes_nothing_false() {
+    let race = capacity_race().await;
+    let room = race.rig.room;
+    let (kira, loser, join) = (&race.rig.kira, race.loser(), race.loser_join());
+    write(kira, &room, Kind::Remove, remove_body(&loser.peer));
+    exchange(&[kira, &race.rig.mina, &race.rig.joon]).await;
+    assert!(!is_current(loser, &room, &loser.peer), "premise: removed");
+    review(loser).await;
+    assert_eq!(refusals_of(loser, &room, &join), 0);
+    assert_eq!(hand_of(loser, &join), None);
 }
