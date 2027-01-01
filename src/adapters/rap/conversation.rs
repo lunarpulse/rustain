@@ -967,6 +967,13 @@ pub enum Settle {
     /// (a legacy signed ping included), and the late outcome reaches the sender as
     /// separately attributed late evidence.
     Pending,
+    /// The receiver decided, after admission, to refuse this exact signed submission,
+    /// and told the sender so definitively (`refused(reason)`). The frame is consumed all
+    /// the same: its feed position is committed, so the sender's typed refusal stays true
+    /// and a copy of the submission that is still within its frame validity can never be
+    /// taken afterwards (an item that ran out while a consent card was open would
+    /// otherwise start a new lifetime on the second presentation).
+    Spent,
 }
 
 pub struct Handled {
@@ -1263,7 +1270,7 @@ impl ConversationWire {
                     }
                     .encode(),
                 ),
-                settle: Settle::Rollback,
+                settle: Settle::Spent,
             },
             Some(ArrivalVerdict::Malformed) => Handled::refuse(FrameRefusal::Malformed),
             Some(ArrivalVerdict::Unavailable) => Handled::refuse(FrameRefusal::Unavailable),

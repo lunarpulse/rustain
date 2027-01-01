@@ -1190,6 +1190,114 @@ mod tests {
             );
         }
 
+        /// A paired sender that records who it was asked to tell and what.
+        #[cfg(feature = "p2p")]
+        struct PairedStand(mpsc::UnboundedSender<(Recipient, ReceiptNote)>);
+
+        #[cfg(feature = "p2p")]
+        #[async_trait::async_trait]
+        impl ReceiptSender for PairedStand {
+            async fn send(&self, to: &Recipient, note: ReceiptNote) -> bool {
+                let _ = self.0.send((to.clone(), note));
+                true
+            }
+        }
+
+        /// A waiting paired item at an otherwise idle receiver runs out: its sender is told
+        /// `refused(expired)`, through the paired lane and with the grant it was admitted
+        /// under, at the item's own deadline and not before (D-186: that deadline is the
+        /// signed item lifetime, not the frame's validity).
+        #[cfg(feature = "p2p")]
+        #[tokio::test(start_paused = true)]
+        async fn the_sender_of_a_waiting_paired_item_is_told_it_expired_at_its_deadline() {
+            use crate::adapters::conversation::scheduler::ConversationScheduler;
+            use std::sync::atomic::AtomicU64;
+
+            let clock = Arc::new(AtomicU64::new(1_000));
+            let ticking = Arc::clone(&clock);
+            let table: toml::Value = toml::from_str(&format!(
+                "[tools.config.conversation]\nenabled = true\n\
+                 [tools.config.conversation.peers.{}]\naccept = \"allow\"\ncan_interrupt = false\n",
+                peer(7).as_str()
+            ))
+            .unwrap();
+            let policy = ConversationPolicy::from_tools_config(
+                table.get("tools").and_then(|t| t.get("config")),
+            )
+            .expect("policy");
+            let receiver = Arc::new(ConversationReceiver::new(
+                LocalPrincipal::parse("hq").unwrap(),
+                SessionIncarnation::from_bytes([1; 16]),
+                policy,
+                Startup::ProvenFresh,
+                Arc::new(move || ticking.load(Ordering::SeqCst)),
+                Arc::new(Standing),
+            ));
+            let publisher = ReceiptPublisher::spawn_with(&receiver, Bounds::default());
+            let (told_tx, mut told) = mpsc::unbounded_channel();
+            let sender: Arc<dyn ReceiptSender> = Arc::new(PairedStand(told_tx));
+            assert!(publisher.serve_paired(&sender));
+            let scheduler = Arc::new(ConversationScheduler::new(
+                Arc::clone(&receiver),
+                Arc::new(IdleSession),
+            ));
+            scheduler.watch_deadlines();
+            arrive(&receiver, 7, "p1").await;
+            let deadline = receiver.next_deadline_ms().expect("the item waits");
+            assert!(deadline > 1_000 + 60_000, "it outlives a frame's minute");
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            // Whatever it was told on arrival, it has not been told `expired`.
+            while let Ok((_, note)) = told.try_recv() {
+                assert_ne!(
+                    note.receipt,
+                    DeliveryReceipt::Refused(RefusalReason::Expired)
+                );
+            }
+
+            clock.store(deadline - 1, Ordering::SeqCst);
+            tokio::time::advance(Duration::from_millis(deadline - 1_000 - 1)).await;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            while let Ok((_, note)) = told.try_recv() {
+                assert_ne!(
+                    note.receipt,
+                    DeliveryReceipt::Refused(RefusalReason::Expired)
+                );
+            }
+
+            clock.store(deadline, Ordering::SeqCst);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let mut expired = None;
+            for _ in 0..5_000 {
+                if let Ok((to, note)) = told.try_recv() {
+                    if note.receipt == DeliveryReceipt::Refused(RefusalReason::Expired) {
+                        expired = Some((to, note));
+                        break;
+                    }
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                tokio::task::yield_now().await;
+            }
+            let (to, note) = expired.expect("the sender is told it expired");
+            assert_eq!(
+                to,
+                Recipient::Paired {
+                    peer: peer(7),
+                    grant: GrantId::parse("g1").unwrap()
+                }
+            );
+            assert_eq!(note.message.as_str(), "p1");
+            assert_eq!(note.from_incarnation, receiver.incarnation());
+            assert_eq!(
+                note.to_incarnation,
+                SessionIncarnation::from_bytes([17; 16])
+            );
+        }
+
         /// A receipt for a paired peer, which the stand-in does not serve: it only takes a lane.
         fn told_paired(peer_byte: u8, message: &str) -> Told {
             told_item(

@@ -239,6 +239,13 @@ struct Entry {
     valid_until_ms: u64,
 }
 
+/// The least time a content id stays fenced once it is decided, from the decision. An item
+/// may be signed to live for less than its frame is valid (`lifetime_ms` below the frame's
+/// validity, up to twice 60 s), and a fence that ends with the item would let a copy of that
+/// same submission, still within its frame validity, start a second life. Twice the frame
+/// validity a receiver accepts.
+const MIN_ID_FENCE_MS: u64 = 120_000;
+
 struct Tomb {
     digest: [u8; 32],
     receipt: DeliveryReceipt,
@@ -719,12 +726,15 @@ impl ConversationMailbox {
     }
 
     /// Asks addressed to this side still waiting for our reply, each typed and
-    /// independent. An intervening steer or another ask's reply clears none.
+    /// independent. An intervening steer or another ask's reply clears none. An ask past
+    /// its horizon at `now_ms` is not wanted, whether or not anything has since swept it
+    /// out: an idle mailbox must not offer a reply the asking side will refuse.
     #[must_use]
-    pub fn reply_wanted(&self) -> Vec<(AskHandle, AskAddressee)> {
+    pub fn reply_wanted(&self, now_ms: u64) -> Vec<(AskHandle, AskAddressee)> {
         let mut wanted: Vec<_> = self
             .in_asks
             .iter()
+            .filter(|(_, a)| a.until_ms > now_ms)
             .map(|(h, a)| (h.clone(), a.addressee))
             .collect();
         wanted.sort_by(|a, b| a.0.message.cmp(&b.0.message));
@@ -848,7 +858,7 @@ impl ConversationMailbox {
                 Tomb {
                     digest,
                     receipt: receipt.clone(),
-                    until_ms,
+                    until_ms: until_ms.max(self.clock_ms.saturating_add(MIN_ID_FENCE_MS)),
                 },
             );
         }
@@ -890,7 +900,9 @@ impl ConversationMailbox {
             Tomb {
                 digest: entry.digest,
                 receipt: receipt.clone(),
-                until_ms: entry.valid_until_ms,
+                until_ms: entry
+                    .valid_until_ms
+                    .max(self.clock_ms.saturating_add(MIN_ID_FENCE_MS)),
             },
         );
         self.emit(

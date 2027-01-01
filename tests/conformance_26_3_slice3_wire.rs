@@ -1343,6 +1343,16 @@ fn signed(
     prev_hash: Vec<u8>,
     body: serde_json::Value,
 ) -> AgentEnvelope<serde_json::Value> {
+    signed_until(sender_seed, sequence, prev_hash, body, wall_ms() + 60_000)
+}
+
+fn signed_until(
+    sender_seed: u8,
+    sequence: u64,
+    prev_hash: Vec<u8>,
+    body: serde_json::Value,
+    not_after: i64,
+) -> AgentEnvelope<serde_json::Value> {
     let signer = AgentSigner::from_signing_key(signing_key(sender_seed));
     let id = signer.identity().peer_id.as_str().to_owned();
     signer
@@ -1353,7 +1363,7 @@ fn signed(
             MessageKind::Conversation,
             String::new(),
             sequence,
-            wall_ms() + 60_000,
+            not_after,
             format!("hand-{sequence}"),
             prev_hash,
             body,
@@ -1367,12 +1377,16 @@ async fn unknown_kinds_versions_fields_and_misaddressed_frames_are_refused_with_
         let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
         let to = srv.peer.as_str();
         let inc = serde_json::to_value(srv.host.incarnation()).unwrap();
+        let grant =
+            serde_json::to_value(srv.host.paired(&hq.peer).await.expect("paired").grant).unwrap();
+        // A body the receiver would take: each case changes one thing about it.
         let content = |patch: &dyn Fn(&mut serde_json::Value)| {
             let mut body = serde_json::json!({
                 "op": "content", "v": 1, "to": to, "thread": "t", "message": "m-x",
                 "intent": {"kind": "text"}, "mode": "Steer",
                 "from_incarnation": hex::encode([7_u8; 16]),
-                "to_incarnation": inc, "body": "hi"
+                "to_incarnation": inc, "grant": grant,
+                "lifetime_ms": 60_000, "body": "hi"
             });
             patch(&mut body);
             body
@@ -1382,6 +1396,16 @@ async fn unknown_kinds_versions_fields_and_misaddressed_frames_are_refused_with_
             (
                 "future version",
                 content(&|b| b["v"] = serde_json::json!(2)),
+            ),
+            (
+                "no item lifetime",
+                content(&|b| {
+                    b.as_object_mut().unwrap().remove("lifetime_ms");
+                }),
+            ),
+            (
+                "a lifetime that is not a number",
+                content(&|b| b["lifetime_ms"] = serde_json::json!("forever")),
             ),
             (
                 "unknown field",
@@ -2830,9 +2854,8 @@ async fn present(hq: &Node, envelope: AgentEnvelope<serde_json::Value>) -> Frame
     tokio::time::timeout(BOUND, answer).await.unwrap().unwrap()
 }
 
-/// A message that waits far longer than its frame was valid is still there, lapses at the
-/// item lifetime and not a moment before, and is told to its sender as expired; a revoke ends
-/// a waiting one at once, whatever life it has left.
+/// A message that waits far longer than its frame was valid is still there, and a revoke
+/// ends a waiting one at once, whatever life it has left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_message_outlives_its_frame_lapses_at_the_item_lifetime_and_a_revoke_ends_it_at_once()
  {
@@ -2897,9 +2920,13 @@ async fn a_held_message_outlives_its_frame_lapses_at_the_item_lifetime_and_a_rev
     .expect("bounded");
 }
 
-/// Expiry at the cap, and the receipt that says so reaches the sender while it still watches.
+/// Expiry at the cap, and the receipt that says so is taken by the sender's own record while it
+/// still watches, and no longer once its horizon has passed. The receiver's deadline and the
+/// publisher that tells the sender are driven by
+/// `receipt_publisher::the_sender_of_a_waiting_paired_item_is_told_it_expired_at_its_deadline`;
+/// this is the sender's half of the same path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_expired_message_is_told_to_its_sender_within_the_sender_horizon() {
+async fn an_expired_receipt_is_taken_by_the_senders_record_within_its_horizon_and_not_after() {
     tokio::time::timeout(BOUND, async {
         let (clock, hold) = receiver_on_a_hand_clock("hold");
         let (hq, srv) = rig(Spec::new(1, "srv", 2), hold).await;
@@ -2921,11 +2948,24 @@ async fn an_expired_message_is_told_to_its_sender_within_the_sender_horizon() {
             ))
             .await
             .expect("submitted");
+        let late = link
+            .submit_request(request(
+                &srv,
+                DeliveryIntent::Text,
+                DeliveryMode::Steer,
+                "late",
+            ))
+            .await
+            .expect("submitted");
         let seen = link
             .observe(&sent.attempt, 0, Duration::from_secs(20))
             .await
             .expect("tracked");
         assert!(matches!(last(&seen.events), DeliveryReceipt::Held(_)));
+        let late_seen = link
+            .observe(&late.attempt, 0, Duration::from_secs(20))
+            .await
+            .expect("tracked");
         let start = clock.load(Ordering::SeqCst);
         let key = item_key(&hq, &sent.message);
         let receipt = |srv: &Node| {
@@ -2938,7 +2978,11 @@ async fn an_expired_message_is_told_to_its_sender_within_the_sender_horizon() {
         assert_eq!(srv.receiver.retire_expired(), 0, "not a millisecond early");
         assert!(matches!(receipt(&srv), Some(DeliveryReceipt::Held(_))));
         clock.store(deadline, Ordering::SeqCst);
-        assert_eq!(srv.receiver.retire_expired(), 1);
+        assert_eq!(
+            srv.receiver.retire_expired(),
+            2,
+            "both wait to one deadline"
+        );
         assert_eq!(
             receipt(&srv),
             Some(DeliveryReceipt::Refused(RefusalReason::Expired))
@@ -2968,6 +3012,38 @@ async fn an_expired_message_is_told_to_its_sender_within_the_sender_horizon() {
         assert_eq!(
             last(&after.events),
             DeliveryReceipt::Refused(RefusalReason::Expired)
+        );
+
+        // The sender's own horizon is a bound on attribution: past it the same receipt for
+        // the other message is refused and that attempt ends as unknown(held).
+        wall.fetch_add(
+            i64::try_from(OBSERVE_HORIZON_MS).expect("fits") - told_at + 1,
+            Ordering::SeqCst,
+        );
+        assert!(!link.apply_receipt(
+            &srv.peer,
+            &ReceiptBody {
+                v: WIRE_VERSION,
+                to: link.local_peer().as_str().to_owned(),
+                thread: late.thread.clone(),
+                message: late.message.clone(),
+                from_incarnation: srv.host.incarnation(),
+                to_incarnation: hq.host.incarnation(),
+                grant: srv.host.paired(&hq.peer).await.expect("paired").grant,
+                receipt: DeliveryReceipt::Refused(RefusalReason::Expired),
+            }
+        ));
+        let ended = link
+            .observe(
+                &late.attempt,
+                late_seen.events.len(),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect("tracked");
+        assert_eq!(
+            last(&ended.events),
+            DeliveryReceipt::Unknown(LastConfirmed::Held)
         );
     })
     .await
@@ -3056,13 +3132,110 @@ async fn a_signed_lifetime_is_capped_by_the_receiver_tamper_evident_and_never_re
             "an expired item is not revived by its own frame"
         );
 
-        // A fresh frame for the same message id and body is the same message: it is
-        // answered from what the mailbox remembers and queues nothing twice.
-        let again = frame(4, hash, "m-over", "Steer", ITEM_LIFETIME_MS).await;
+        // A frame whose own validity has run out is refused at the door, whatever life its
+        // item was signed for, and it takes no feed position: the next frame is still at 4.
+        let mut stale_body = content_frame(
+            &hq,
+            &srv,
+            4,
+            hash.clone(),
+            "m-stale",
+            "Steer",
+            serde_json::json!(ITEM_LIFETIME_MS),
+        )
+        .await
+        .body;
+        stale_body["message"] = serde_json::json!("m-stale");
+        let stale = signed_until(1, 4, hash.clone(), stale_body, wall_ms() - 1);
+        assert!(!present(&hq, stale).await.outcome.is_accepted());
+        assert_eq!(item_left_ms(&srv, &hq, "m-stale", start), None);
+
+        // A fresh frame for an id whose item has lapsed is the same message while the
+        // id is fenced: it queues nothing and revives nothing.
+        let fenced = frame(4, hash, "m-short", "Steer", 90_000).await;
+        let hash = entry_hash(&fenced.header).expect("hash");
+        let _ = present(&hq, fenced).await;
+        assert_eq!(item_left_ms(&srv, &hq, "m-short", start), None);
+        assert_eq!(
+            receipt("m-short"),
+            Some(DeliveryReceipt::Refused(RefusalReason::Expired))
+        );
+
+        // And for an id still waiting it is answered from what the mailbox holds.
+        let again = frame(5, hash, "m-over", "Steer", ITEM_LIFETIME_MS).await;
         let left_before = item_left_ms(&srv, &hq, "m-over", start);
         assert!(present(&hq, again).await.outcome.is_accepted());
         assert_eq!(item_left_ms(&srv, &hq, "m-over", start), left_before);
         assert_eq!(receipt("m-over"), Some(DeliveryReceipt::Queued));
+    })
+    .await
+    .expect("bounded");
+}
+
+/// A submission signed for less than its frame stays valid for, that runs out while the
+/// receiver waits on a consent card, is refused as expired. That refusal is definitive, so the
+/// submission is spent: presenting the same signed frame again, still inside its frame
+/// validity, is a replay and neither opens a card nor queues anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_submission_refused_as_expired_during_consent_cannot_be_taken_by_presenting_it_again() {
+    tokio::time::timeout(BOUND, async {
+        let mut slow = Spec::new(2, "hq", 1);
+        slow.consent = Consent::gated(VerifiedPeerConsent::Accept);
+        let consent = slow.consent.clone();
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), slow).await;
+        let frame = content_frame(
+            &hq,
+            &srv,
+            1,
+            Vec::new(),
+            "m-spent",
+            "Steer",
+            serde_json::json!(1),
+        )
+        .await;
+
+        let presenting = present(&hq, frame.clone());
+        let answering = async {
+            // The card opens (or, if the millisecond ran out first, never does); the writer
+            // then answers it after the item's one millisecond has certainly passed.
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                while consent.calls() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            consent.answer_card();
+        };
+        let (reply, ()) = tokio::join!(presenting, answering);
+        assert!(matches!(
+            reply.outcome,
+            FrameOutcome::Refused(FrameRefusal::Declined)
+        ));
+        assert_eq!(
+            proof_from_verdict(
+                reply.outcome,
+                reply.answer.as_deref(),
+                LastConfirmed::Nothing
+            ),
+            DeliveryReceipt::Refused(RefusalReason::Expired)
+        );
+        let cards = consent.calls();
+
+        let again = present(&hq, frame).await;
+        assert!(
+            matches!(
+                again.outcome,
+                FrameOutcome::Refused(FrameRefusal::FeedPositionMismatch)
+            ),
+            "{again:?}"
+        );
+        assert_eq!(consent.calls(), cards, "no second card");
+        assert_eq!(
+            item_left_ms(&srv, &hq, "m-spent", 0),
+            None,
+            "nothing queued"
+        );
     })
     .await
     .expect("bounded");

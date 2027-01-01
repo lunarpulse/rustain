@@ -520,6 +520,19 @@ impl ConversationReceiver {
         (self.now_ms)()
     }
 
+    /// The asks addressed to this side that are still open at this receiver's clock now:
+    /// one past its horizon is not offered even if nothing has swept it out yet.
+    #[must_use]
+    pub fn reply_wanted(
+        &self,
+    ) -> Vec<(
+        crate::domain::models::conversation_delivery::AskHandle,
+        crate::domain::models::conversation_delivery::AskAddressee,
+    )> {
+        let now = (self.now_ms)();
+        self.with_mailbox(|mailbox| mailbox.reply_wanted(now))
+    }
+
     /// Read or drive the mailbox directly (observation, writer-surface adapters).
     pub fn with_mailbox<R>(&self, f: impl FnOnce(&mut ConversationMailbox) -> R) -> R {
         f(&mut self.state.lock().mailbox)
