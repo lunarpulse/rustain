@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use serde_json::Value;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -305,37 +306,41 @@ impl Daemon {
         id
     }
 
+    /// Connect and attach: the whole handshake is bounded by one deadline.
     async fn attach(&self, read_only: bool) -> UnixStream {
-        let mut stream = tokio::time::timeout(DEADLINE, UnixStream::connect(&self.path))
-            .await
-            .expect("connect deadline")
-            .expect("connect the daemon");
-        let signer =
-            AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&[77; 32]));
-        {
-            let (mut reader, mut writer) = stream.split();
-            answer_attach_challenge(
-                &mut reader,
-                &mut writer,
-                read_only,
-                ConnectionTier::TrustedLocal,
-                &signer,
-            )
-            .await
-            .expect("signed attach");
-        }
-        match next_frame(&mut stream).await {
-            DaemonFrame::AttachAck { granted_mode, .. } => assert_eq!(
-                granted_mode,
-                if read_only {
-                    AttachMode::ReadOnly
-                } else {
-                    AttachMode::ReadWrite
-                }
-            ),
-            other => panic!("AttachAck expected, got {other:?}"),
-        }
-        stream
+        tokio::time::timeout(DEADLINE, async {
+            let mut stream = UnixStream::connect(&self.path)
+                .await
+                .expect("connect the daemon");
+            let signer =
+                AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&[77; 32]));
+            {
+                let (mut reader, mut writer) = stream.split();
+                answer_attach_challenge(
+                    &mut reader,
+                    &mut writer,
+                    read_only,
+                    ConnectionTier::TrustedLocal,
+                    &signer,
+                )
+                .await
+                .expect("signed attach");
+            }
+            match next_frame(&mut stream).await {
+                DaemonFrame::AttachAck { granted_mode, .. } => assert_eq!(
+                    granted_mode,
+                    if read_only {
+                        AttachMode::ReadOnly
+                    } else {
+                        AttachMode::ReadWrite
+                    }
+                ),
+                other => panic!("AttachAck expected, got {other:?}"),
+            }
+            stream
+        })
+        .await
+        .expect("attach deadline")
     }
 
     async fn stop(self) {
@@ -347,37 +352,87 @@ impl Daemon {
     }
 }
 
-async fn next_frame(stream: &mut UnixStream) -> DaemonFrame {
-    tokio::time::timeout(DEADLINE, read_frame::<_, DaemonFrame>(stream))
+/// The next frame on `stream` as the JSON the daemon wrote, before any type has read it, and
+/// as the type reads it. No deadline of its own: the caller holds one for the whole wait, since
+/// a deadline per frame does not bound a stream of frames that never match.
+async fn next_raw(stream: &mut UnixStream) -> (Value, DaemonFrame) {
+    let raw = read_frame::<_, Value>(stream)
         .await
-        .expect("frame deadline")
         .expect("decode a daemon frame")
-        .expect("the connection is open")
+        .expect("the connection is open");
+    let frame = serde_json::from_value(raw.clone()).expect("the frame is a daemon frame");
+    (raw, frame)
 }
 
-/// The next roster the daemon sends on `stream`, with the frame's bytes.
-async fn next_roster(stream: &mut UnixStream) -> (RosterView, String) {
-    loop {
-        let frame = next_frame(stream).await;
-        if let DaemonFrame::Roster { view } = &frame {
-            let bytes = serde_json::to_string(&frame).expect("encode the frame");
-            return (view.clone(), bytes);
+async fn next_frame(stream: &mut UnixStream) -> DaemonFrame {
+    next_raw(stream).await.1
+}
+
+/// The next roster the daemon sends on `stream`: what the client types read of it, and the
+/// `view` object exactly as it was on the wire. One deadline bounds the whole wait.
+async fn next_roster(stream: &mut UnixStream) -> (RosterView, Value) {
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let (raw, frame) = next_raw(stream).await;
+            if let DaemonFrame::Roster { view } = frame {
+                return (view, raw["roster"]["view"].clone());
+            }
         }
-    }
+    })
+    .await
+    .expect("a roster frame before the deadline")
 }
 
-/// The first roster the daemon sends after a refresh that `settled` holds of.
+/// The first roster the daemon sends after a refresh that `settled` holds of, under one
+/// deadline.
 async fn refreshed(
     daemon: &Daemon,
     stream: &mut UnixStream,
     settled: impl Fn(&RosterView) -> bool,
 ) -> RosterView {
     daemon.server.refresh_roster().await;
-    loop {
-        let (view, _) = next_roster(stream).await;
-        if settled(&view) {
-            return view;
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let (view, _) = next_roster(stream).await;
+            if settled(&view) {
+                return view;
+            }
         }
+    })
+    .await
+    .expect("a settled roster before the deadline")
+}
+
+/// What a read-only mirror may be sent of `whole`: the counts and the two counters, and
+/// nothing else, exactly as written on the wire.
+fn assert_mirror_is_counts_only(wire: &Value, whole: &RosterView) {
+    let fields = wire.as_object().expect("the view is an object");
+    for (name, value) in fields {
+        match name.as_str() {
+            "epoch" | "seq" | "tally" | "omitted" => {}
+            // Absent or null: no row, key, label, target or amount.
+            "rows" | "targets" => assert!(value.is_null(), "the mirror was sent {name}: {wire}"),
+            other => panic!("the mirror was sent an unmodeled field {other}: {wire}"),
+        }
+    }
+    let tally = &wire["tally"];
+    let counted = |name: &str| tally[name].as_u64().expect("a count");
+    assert_eq!(
+        tally.as_object().map(serde_json::Map::len),
+        Some(5),
+        "the tally is the five counts: {wire}"
+    );
+    assert_eq!(counted("total"), whole.tally.total as u64, "{wire}");
+    assert_eq!(counted("needsYou"), whole.tally.needs_you as u64, "{wire}");
+    assert_eq!(counted("waiting"), whole.tally.waiting as u64, "{wire}");
+    assert_eq!(counted("working"), whole.tally.working as u64, "{wire}");
+    assert_eq!(counted("finished"), whole.tally.finished as u64, "{wire}");
+    assert_eq!(wire["omitted"].as_u64().unwrap_or(0), 0, "{wire}");
+    for private in ["$", "alpha", "peer-reported", "tokens of", "srv-"] {
+        assert!(
+            !wire.to_string().contains(private),
+            "the mirror was sent {private}: {wire}"
+        );
     }
 }
 
@@ -394,10 +449,8 @@ fn spend<'a>(view: &'a RosterView, label: &str) -> Option<&'a str> {
     row(view, label).spend.as_deref()
 }
 
-/// The words of `label`'s row as the tab paints them, standing and narrow.
-fn painted(view: &RosterView, label: &str) -> (String, String) {
-    let mut state = TuiState::new(80, 24);
-    assert!(apply_view(&mut state, view.clone()));
+/// The words of `label`'s row as the tab paints them from what it holds, standing and narrow.
+fn painted(state: &TuiState, label: &str) -> (String, String) {
     let list = attached_list(&state.roster);
     let found = list
         .rows
@@ -490,6 +543,19 @@ async fn each_agent_shows_only_its_own_attributed_spend_in_its_own_units_and_not
     daemon.server.refresh_roster().await;
     let mut writer = daemon.attach(false).await;
     let (view, _) = next_roster(&mut writer).await;
+    // The tab the writer's frames fill: one state for the whole test, so that a withdrawn price
+    // is seen to leave a row that showed it.
+    let mut tab = TuiState::new(80, 24);
+    assert!(apply_view(&mut tab, view.clone()));
+    // A read-only mirror attached from the first frame is told the count and nothing else.
+    let mut first_mirror = daemon.attach(true).await;
+    let (counts, wire) = next_roster(&mut first_mirror).await;
+    assert!(counts.rows.is_none() && counts.targets.is_none(), "{wire}");
+    assert_eq!(
+        view.tally.total, 13,
+        "premise: thirteen agents, ten children and three paired servers"
+    );
+    assert_mirror_is_counts_only(&wire, &view);
 
     // Two children, each its own spend against its own effective allowance.
     assert_eq!(spend(&view, "alpha"), Some("$0.42 of $2.00"));
@@ -546,12 +612,12 @@ async fn each_agent_shows_only_its_own_attributed_spend_in_its_own_units_and_not
         ("juliet", "$0.20 of $1.90"),
         ("srv-priced", "$0.42 of $2.00 (peer-reported)"),
     ] {
-        let (text, compact) = painted(&view, label);
+        let (text, compact) = painted(&tab, label);
         assert!(text.contains(&format!("\u{B7} {words}")), "{label}: {text}");
         assert!(compact.contains(words), "{label}: {compact}");
     }
     for label in ["delta", "echo", "foxtrot", "srv-unpriced"] {
-        let (text, compact) = painted(&view, label);
+        let (text, compact) = painted(&tab, label);
         assert!(text.contains("spend not reported"), "{label}: {text}");
         assert!(compact.contains("spend n/r"), "{label}: {compact}");
         assert!(!text.contains('$'), "{label} invented an amount: {text}");
@@ -582,6 +648,20 @@ async fn each_agent_shows_only_its_own_attributed_spend_in_its_own_units_and_not
         None,
         "the withdrawn amount is gone"
     );
+    // The tab that showed the price stops showing it when the withdrawn frame is applied to it.
+    let (before, _) = painted(&tab, "srv-priced");
+    assert!(
+        before.contains("$0.42 of $2.00 (peer-reported)"),
+        "{before}"
+    );
+    assert!(apply_view(&mut tab, view.clone()));
+    let (after, compact) = painted(&tab, "srv-priced");
+    assert!(
+        after.contains("spend not reported") && !after.contains('$'),
+        "{after}"
+    );
+    assert!(compact.contains("spend n/r"), "{compact}");
+    assert!(painted(&tab, "alpha").0.contains("$0.42 of $2.00"));
     assert_eq!(
         view.rows.as_ref().map(Vec::len),
         Some(13),
@@ -592,13 +672,8 @@ async fn each_agent_shows_only_its_own_attributed_spend_in_its_own_units_and_not
 
     // A read-only mirror is told a count, not a name and not an amount.
     let mut mirror = daemon.attach(true).await;
-    let (counts, bytes) = next_roster(&mut mirror).await;
-    assert!(counts.rows.is_none(), "{bytes}");
-    for private in ["$0.42", "$0.18", "alpha", "peer-reported", "tokens of"] {
-        assert!(
-            !bytes.contains(private),
-            "the mirror was sent {private}: {bytes}"
-        );
-    }
+    let (counts, wire) = next_roster(&mut mirror).await;
+    assert!(counts.rows.is_none() && counts.targets.is_none(), "{wire}");
+    assert_mirror_is_counts_only(&wire, &view);
     daemon.stop().await;
 }

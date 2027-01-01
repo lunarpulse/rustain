@@ -376,7 +376,7 @@ impl RoomHost {
             match self.work(store, &signer, &work, product.as_ref()) {
                 Ok(receipt) => {
                     self.admission().invalidate();
-                    self.record_changed();
+                    self.room_changed(&room);
                     self.stops_after(store);
                     return Ok(receipt);
                 }

@@ -1670,7 +1670,7 @@ pub(super) fn plan(
 }
 
 /// The rooms in this host's data directory. A directory that is no room's name is skipped.
-fn stored_rooms(host: &RoomHost) -> Vec<RoomId> {
+pub(super) fn stored_rooms(host: &RoomHost) -> Vec<RoomId> {
     let Ok(rooms) = std::fs::read_dir(host.data_dir().join(ROOMS_DIR)) else {
         return Vec::new();
     };

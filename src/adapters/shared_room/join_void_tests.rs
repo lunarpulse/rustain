@@ -14,7 +14,8 @@ use serde_json::json;
 
 use super::super::super::authority_tests::{Room3, coop_body};
 use super::super::super::fold::{Role, Void};
-use super::super::super::tests::text;
+use super::super::super::invites::BookFile;
+use super::super::super::tests::{remove_body, text};
 use super::*;
 
 struct Rig {
@@ -86,12 +87,26 @@ fn role_of(node: &Node, room: &RoomId, whom: &PeerId) -> Option<Role> {
         .expect("the room is held")
 }
 
-fn hand_of(node: &Node, invite: &EntryHash) -> VoidHand {
-    node.book
-        .sent_one(invite)
-        .expect("the book reads")
-        .expect("the row is there")
-        .hand
+/// The duties this host has written down.
+fn hands(node: &Node) -> Vec<StoredHand> {
+    node.book.read().expect("the book reads").hands
+}
+
+/// How far the duty of `join` has got on this host; `None` when none is written down.
+fn hand_of(node: &Node, join: &EntryHash) -> Option<VoidHand> {
+    hands(node)
+        .into_iter()
+        .find(|held| held.join == *join)
+        .map(|held| held.state)
+}
+
+/// The join `author` wrote in the copy `node` holds of `room`.
+fn join_by(node: &Node, room: &RoomId, author: &Node) -> EntryHash {
+    node.entries(room, Kind::Join)
+        .into_iter()
+        .find(|entry| entry.entry().author == author.peer)
+        .expect("the join the author wrote")
+        .hash()
 }
 
 /// Kira's room with Mina appointed co-operator and Joon admitted, all holding it; nobody has
@@ -191,11 +206,11 @@ async fn an_invitee_of_a_join_a_partitioned_co_operator_confirmed_is_refused_on_
         is_current(pearl, &room, &pearl.peer),
         "the baseline of the defect: nothing tells Pearl yet"
     );
-    assert_eq!(hand_of(mina, &invite), VoidHand::Unseen);
+    assert_eq!(hand_of(mina, &join.hash()), None);
 
     // Mina's host sees its join void, writes the duty down and hands the invalidator over.
     review(mina).await;
-    assert_eq!(hand_of(mina, &invite), VoidHand::Taken);
+    assert_eq!(hand_of(mina, &join.hash()), Some(VoidHand::Taken));
     assert!(net_pushes(&rig.net, pearl) > 0);
     assert!(
         pearl
@@ -254,7 +269,7 @@ async fn an_invitee_of_a_join_a_partitioned_co_operator_confirmed_is_refused_on_
         joon.received_state(&joon_invite(kira, &room)),
         ReceivedState::Joined
     );
-    assert_eq!(hand_of(kira, &joon_invite(kira, &room)), VoidHand::Unseen);
+    assert!(hands(kira).is_empty(), "a join that stands owes nothing");
 }
 
 fn net_pushes(net: &Net, to: &Node) -> usize {
@@ -293,23 +308,24 @@ async fn an_invitee_that_is_offline_is_handed_the_withdrawal_after_a_restart_of_
         .expect("accepted");
     settle(&[&mina, pearl]).await;
     exchange(&[kira, &mina, joon]).await;
+    let join = join_by(&mina, &room, &mina);
 
     // Pearl's host is down when the duty falls due: the push fails, the duty stays written.
     rig.net.take_down(&pearl.peer);
     review(&mina).await;
-    assert_eq!(hand_of(&mina, &invite), VoidHand::Owed);
+    assert_eq!(hand_of(&mina, &join), Some(VoidHand::Owed));
     assert!(is_current(pearl, &room, &pearl.peer));
 
     // The inviter's host restarts; Pearl is back. The duty is found again in the book.
     mina.restart();
     rig.net.bring_up(&pearl.peer);
     assert_eq!(
-        hand_of(&mina, &invite),
-        VoidHand::Owed,
+        hand_of(&mina, &join),
+        Some(VoidHand::Owed),
         "it survives a restart"
     );
     review(&mina).await;
-    assert_eq!(hand_of(&mina, &invite), VoidHand::Taken);
+    assert_eq!(hand_of(&mina, &join), Some(VoidHand::Taken));
     assert!(
         pearl
             .host
@@ -333,7 +349,7 @@ async fn a_join_of_a_co_operator_whose_role_stands_hands_nothing_to_its_invitee(
     let pushes = net_pushes(&rig.net, pearl);
     review(mina).await;
     review(pearl).await;
-    assert_eq!(hand_of(mina, &invite), VoidHand::Unseen);
+    assert!(hands(mina).is_empty(), "no duty is written down");
     assert_eq!(
         net_pushes(&rig.net, pearl),
         pushes,
@@ -387,25 +403,472 @@ async fn a_record_change_wakes_a_quiet_review_and_the_loop_hands_over_and_refuse
 }
 
 #[test]
-fn a_book_written_before_the_duty_existed_reads_as_unseen() {
-    let row = StoredSent {
-        hash: EntryHash::from_hash(Hash32::of(b"row")),
-        to: peer(&signer(2)),
+fn a_book_written_before_the_duty_existed_owes_nothing() {
+    let mut value = serde_json::to_value(BookFile::default()).expect("a book encodes");
+    assert_eq!(value["hands"], json!([]));
+    value.as_object_mut().expect("an object").remove("hands");
+    let old: BookFile = serde_json::from_value(value).expect("an old book reads");
+    assert!(old.hands.is_empty());
+    let row = StoredHand {
+        join: EntryHash::from_hash(Hash32::of(b"join")),
+        by: EntryHash::from_hash(Hash32::of(b"by")),
+        invite: EntryHash::from_hash(Hash32::of(b"invite")),
         room: Scene::new().room(),
+        to: peer(&signer(2)),
         version: 3,
-        deadline: Deadline::after(&some_time()).expect("a clock"),
-        state: SentState::Joined {
-            join: EntryHash::from_hash(Hash32::of(b"join")),
-        },
-        notified: false,
+        state: VoidHand::Owed,
+    };
+    let mut book = BookFile::default();
+    assert!(book.owe_hand(row.clone()).expect("written"));
+    assert!(
+        !book.owe_hand(row.clone()).expect("read"),
+        "written down once"
+    );
+    let mut taken = row.clone();
+    taken.state = VoidHand::Taken;
+    book.hands[0] = taken;
+    let mut moved = row;
+    moved.by = EntryHash::from_hash(Hash32::of(b"another"));
+    assert!(book.owe_hand(moved).expect("rewritten"));
+    assert_eq!(
+        book.hands[0].state,
+        VoidHand::Owed,
+        "what was taken is not what the record says now"
+    );
+}
+
+/// Wait until `done` holds; the hang guard is the only clock.
+async fn until(done: impl Fn() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !done() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the awaited state came");
+}
+
+/// Whether the hand-over of `join` on `node` waits on its backoff.
+fn waits(node: &Node, join: &EntryHash) -> bool {
+    node.join
+        .schedule
+        .lock()
+        .get(&Job::Hand(*join))
+        .is_some_and(|slot| slot.next.is_some())
+}
+
+async fn later(nodes: &[&Node]) {
+    for node in nodes {
+        node.clock.advance(Duration::from_secs(3_600));
+    }
+}
+
+/// F1: the withdrawal is pushed while Pearl has no room yet (the proof of her join has not
+/// reached her), so she refuses the push as any non-member does. That refusal is no receipt: the
+/// proof reaches her later, she lands from it, and the duty is still owed when she has.
+#[tokio::test]
+async fn a_push_refused_before_the_invitee_has_landed_leaves_the_duty_owed() {
+    let rig = rig().await;
+    let (kira, mina, pearl, room) = (&rig.kira, &rig.mina, &rig.pearl, rig.room);
+    let withdrawal = write(kira, &room, Kind::CoopWithdraw, coop_body(&mina.peer));
+    let invite = mina.offer(&room, pearl).await;
+    settle(&[mina, pearl]).await;
+    // The proof of Pearl's join is lost on its way: she holds no room.
+    rig.net.lose_next(&pearl.peer, "result");
+    pearl
+        .join
+        .accept(&invite, "session-pearl", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[mina, pearl]).await;
+    assert_eq!(
+        pearl.received_state(&invite),
+        ReceivedState::Waiting,
+        "premise: the proof has not reached Pearl"
+    );
+
+    // Mina learns of the withdrawal, and her join worker pushes it to a host with no room.
+    mina.host
+        .ingest(&room, withdrawal.clone())
+        .expect("Mina learns of it");
+    let join = join_by(mina, &room, mina);
+    review(mina).await;
+    assert!(
+        rig.net.count(&pearl.peer, "push") > 0,
+        "premise: the push was tried"
+    );
+    assert_eq!(
+        hand_of(mina, &join),
+        Some(VoidHand::Owed),
+        "a refusal from a host with no room is not a receipt"
+    );
+
+    // Pearl asks again; the proof reaches her and she lands from it: the join still looks valid
+    // on her copy.
+    later(&[pearl]).await;
+    review(pearl).await;
+    settle(&[mina, pearl]).await;
+    assert_eq!(pearl.received_state(&invite), ReceivedState::Joined);
+    assert!(is_current(pearl, &room, &pearl.peer));
+
+    // The duty is paid on its next attempt, now that she can take it.
+    later(&[mina]).await;
+    review(mina).await;
+    assert_eq!(hand_of(mina, &join), Some(VoidHand::Taken));
+    assert!(
+        pearl
+            .host
+            .read_room(&room, |store| store.set().get(&withdrawal.hash()).is_some())
+            .expect("held")
+    );
+    review(pearl).await;
+    assert!(!is_current(pearl, &room, &pearl.peer));
+    assert_eq!(
+        pearl.received_state(&invite),
+        ReceivedState::Refused(InviteRefusal::NotAuthority)
+    );
+}
+
+/// F1: a pairing that is gone reaches nobody. The duty waits for it and is paid when it is back;
+/// it is not written off.
+#[tokio::test]
+async fn a_duty_with_no_pairing_waits_for_the_pairing_and_is_paid_when_it_returns() {
+    let rig = rig().await;
+    let (kira, mina, pearl, joon, room) = (&rig.kira, &rig.mina, &rig.pearl, &rig.joon, rig.room);
+    write(kira, &room, Kind::CoopWithdraw, coop_body(&mina.peer));
+    let invite = pearl_joins(&rig).await;
+    let join = join_by(mina, &room, mina);
+    exchange(&[kira, mina, joon]).await;
+
+    mina.pairs.revoke(&pearl.signer);
+    review(mina).await;
+    assert_eq!(hand_of(mina, &join), Some(VoidHand::Owed));
+    later(&[mina]).await;
+    review(mina).await;
+    assert_eq!(
+        hand_of(mina, &join),
+        Some(VoidHand::Owed),
+        "nothing was delivered, so nothing is paid"
+    );
+    assert!(is_current(pearl, &room, &pearl.peer));
+
+    mina.pairs.pair(&pearl.signer);
+    later(&[mina]).await;
+    review(mina).await;
+    assert_eq!(hand_of(mina, &join), Some(VoidHand::Taken));
+    review(pearl).await;
+    assert_eq!(
+        pearl.received_state(&invite),
+        ReceivedState::Refused(InviteRefusal::NotAuthority)
+    );
+}
+
+fn filler(room: &RoomId, at: u8, state: SentState, now: &ClockReading) -> StoredSent {
+    StoredSent {
+        hash: EntryHash::from_hash(Hash32::of(&[at])),
+        to: peer(&signer(9)),
+        room: *room,
+        version: 3,
+        deadline: Deadline::after(now).expect("a clock"),
+        state,
+        notified: true,
         at_ms: None,
         terms: None,
         changed: ChangedTerms::default(),
-        hand: VoidHand::Owed,
+    }
+}
+
+/// F2: the invite book holds 64 rows and forgets the oldest settled one to make room. Mina's
+/// `Joined` row of Pearl is that row when she issues her next invite, before anything has told
+/// her the join is void; the record still finds the join when the withdrawal reaches her.
+#[tokio::test]
+async fn a_join_whose_row_a_full_book_forgot_is_still_handed_over_once_the_record_voids_it() {
+    let rig = rig().await;
+    let (kira, mina, pearl, joon, room) = (&rig.kira, &rig.mina, &rig.pearl, &rig.joon, rig.room);
+    let lena = Node::new(&rig.net, 5);
+    pair_all(&[mina, &lena]);
+    write(kira, &room, Kind::CoopWithdraw, coop_body(&mina.peer));
+    let invite = pearl_joins(&rig).await;
+    let join = join_by(mina, &room, mina);
+    mina.book
+        .update(|file| {
+            for at in 0..63 {
+                file.add_sent(filler(&room, at, SentState::Expired, &mina.mono.reading()))?;
+            }
+            Ok(((), true))
+        })
+        .expect("the book fills");
+
+    mina.offer(&room, &lena).await;
+    assert!(
+        mina.book
+            .sent_one(&invite)
+            .expect("the book reads")
+            .is_none(),
+        "premise: the new invite took the place of Pearl's row"
+    );
+
+    exchange(&[kira, mina, joon]).await;
+    review(mina).await;
+    assert_eq!(hand_of(mina, &join), Some(VoidHand::Taken));
+    review(pearl).await;
+    assert!(!is_current(pearl, &room, &pearl.peer));
+    assert_eq!(
+        pearl.received_state(&invite),
+        ReceivedState::Refused(InviteRefusal::NotAuthority)
+    );
+}
+
+/// F2: the withdrawal is known and the row is forgotten before the duty was ever written down,
+/// and the host restarts. The production loop finds the join in the record.
+#[tokio::test]
+async fn a_forgotten_row_and_a_restart_cost_the_invitee_nothing() {
+    let rig = rig().await;
+    let (kira, pearl, joon, room) = (&rig.kira, &rig.pearl, &rig.joon, rig.room);
+    let mut mina = rig.mina;
+    write(kira, &room, Kind::CoopWithdraw, coop_body(&mina.peer));
+    let invite = mina.offer(&room, pearl).await;
+    settle(&[&mina, pearl]).await;
+    pearl
+        .join
+        .accept(&invite, "session-pearl", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[&mina, pearl]).await;
+    exchange(&[kira, &mina, joon]).await;
+    mina.book
+        .update(|file| {
+            file.sent.retain(|row| row.hash != invite);
+            Ok(((), true))
+        })
+        .expect("the row is forgotten");
+    assert!(hands(&mina).is_empty(), "premise: nothing is written down");
+
+    mina.restart();
+    mina.join.work();
+    let loops = [
+        tokio::spawn(RoomJoin::run(Arc::downgrade(&mina.join))),
+        tokio::spawn(RoomJoin::run(Arc::downgrade(&pearl.join))),
+    ];
+    until(|| pearl.received_state(&invite) != ReceivedState::Joined).await;
+    assert_eq!(
+        pearl.received_state(&invite),
+        ReceivedState::Refused(InviteRefusal::NotAuthority)
+    );
+    assert!(!is_current(pearl, &room, &pearl.peer));
+    for running in loops {
+        running.abort();
+    }
+}
+
+/// F2: a duty that is owed pins no row of the invite book: a full book whose only settled row is
+/// that of an owed duty takes the next invite (the row goes), where holding the row would refuse
+/// it after its entry was signed; the duty stays written down.
+#[test]
+fn an_owed_duty_pins_no_row_of_a_full_book() {
+    let now = some_time();
+    let room = Scene::new().room();
+    let mut book = BookFile::default();
+    book.add_sent(filler(&room, 0, SentState::Expired, &now))
+        .expect("room");
+    book.owe_hand(StoredHand {
+        join: EntryHash::from_hash(Hash32::of(b"join")),
+        by: EntryHash::from_hash(Hash32::of(b"by")),
+        invite: EntryHash::from_hash(Hash32::of(&[0])),
+        room,
+        to: peer(&signer(9)),
+        version: 3,
+        state: VoidHand::Owed,
+    })
+    .expect("written");
+    // 63 invites wait for an answer; the settled row of the duty is the 64th.
+    for at in 1..64 {
+        book.add_sent(filler(&room, at, SentState::Offered, &now))
+            .expect("room");
+    }
+    assert_eq!(book.sent.len(), MAX_SENT);
+    book.add_sent(filler(&room, 64, SentState::Offered, &now))
+        .expect("the settled row goes, owed or not");
+    assert_eq!(book.sent.len(), MAX_SENT);
+    assert!(
+        book.sent
+            .iter()
+            .all(|row| row.hash != EntryHash::from_hash(Hash32::of(&[0])))
+    );
+    assert_eq!(book.hands.len(), 1, "the duty stays");
+    assert_eq!(book.hands[0].state, VoidHand::Owed);
+    assert!(
+        book.add_sent(filler(&room, 65, SentState::Offered, &now))
+            .is_err(),
+        "a book of 64 waiting invites is full"
+    );
+}
+
+/// F4: Pearl has landed; the creator withdraws Mina's role and removes her, neither having seen
+/// Pearl's join. Both reach Mina together. Mina is no member on her own copy, and she is the
+/// only host that holds Pearl's join and its void.
+#[tokio::test]
+async fn a_host_its_own_copy_removed_still_hands_over_the_join_it_wrote() {
+    let rig = rig().await;
+    let (kira, mina, pearl, joon, room) = (&rig.kira, &rig.mina, &rig.pearl, &rig.joon, rig.room);
+    let withdrawal = write(kira, &room, Kind::CoopWithdraw, coop_body(&mina.peer));
+    let invite = pearl_joins(&rig).await;
+    let join = join_by(mina, &room, mina);
+    write(kira, &room, Kind::Remove, remove_body(&mina.peer));
+    exchange(&[kira, mina, joon]).await;
+    assert!(
+        !is_current(mina, &room, &mina.peer),
+        "premise: Mina's copy removed her"
+    );
+    assert!(
+        is_current(pearl, &room, &pearl.peer) && is_current(pearl, &room, &mina.peer),
+        "premise: Pearl's copy still counts Mina a member and herself joined"
+    );
+
+    review(mina).await;
+    assert_eq!(hand_of(mina, &join), Some(VoidHand::Taken));
+    assert!(
+        pearl
+            .host
+            .read_room(&room, |store| store.set().get(&withdrawal.hash()).is_some())
+            .expect("held"),
+        "Pearl holds the withdrawal"
+    );
+    review(pearl).await;
+    assert!(!is_current(pearl, &room, &pearl.peer));
+    assert_eq!(
+        pearl.received_state(&invite),
+        ReceivedState::Refused(InviteRefusal::NotAuthority)
+    );
+}
+
+/// F6: the review looks at the rooms a host has a join in, when their record changes, and at no
+/// other; and a duty that waits on its backoff is slept to, not looked at every second.
+#[tokio::test]
+async fn traffic_in_a_room_the_host_holds_no_join_in_wakes_no_review() {
+    let rig = rig().await;
+    let (kira, joon, room) = (&rig.kira, &rig.joon, rig.room);
+    let other = Scene::new();
+    kira.create(&other, "session-kira-other");
+    let elsewhere = other.room();
+    assert_ne!(elsewhere, room);
+    // The start's look at every room is over.
+    review(kira).await;
+    assert!(!kira.join.gather(), "nothing is left to look at");
+    assert!(!kira.join.active.load(Ordering::SeqCst));
+
+    for words in ["one", "two", "three"] {
+        write(kira, &elsewhere, Kind::Chat, text(words));
+    }
+    assert!(
+        !kira.join.gather(),
+        "posts in a room with no join of Kira's wake nothing"
+    );
+    write(
+        kira,
+        &room,
+        Kind::Chat,
+        text("in the room of a join Kira wrote"),
+    );
+    assert!(kira.join.gather(), "a post where Kira wrote a join does");
+    // A host that holds a joined card looks at the room of it too.
+    joon.join.tick().await;
+    assert!(!joon.join.gather());
+    write(
+        joon,
+        &room,
+        Kind::Chat,
+        text("in the room Joon was invited to"),
+    );
+    assert!(joon.join.gather());
+}
+
+#[tokio::test]
+async fn an_owed_duty_is_slept_to_on_its_backoff_and_keeps_the_review_quiet() {
+    let rig = rig().await;
+    let (kira, mina, pearl, joon, room) = (&rig.kira, &rig.mina, &rig.pearl, &rig.joon, rig.room);
+    write(kira, &room, Kind::CoopWithdraw, coop_body(&mina.peer));
+    pearl_joins(&rig).await;
+    let join = join_by(mina, &room, mina);
+    exchange(&[kira, mina, joon]).await;
+    rig.net.take_down(&pearl.peer);
+    review(mina).await;
+    assert_eq!(hand_of(mina, &join), Some(VoidHand::Owed));
+    assert!(waits(mina, &join));
+    assert!(
+        !mina.join.active.load(Ordering::SeqCst),
+        "an owed duty is not a reason to look at the book every second"
+    );
+    assert!(
+        mina.join.next_retry().is_some(),
+        "the loop sleeps to the backoff of the duty"
+    );
+}
+
+/// F3, accepted by the owner (2027-01-01): a hand-over may carry room posts the invitee had not
+/// held, sent only to the invitee the co-operator invited and confirmed. The
+/// objects a hand-over puts on the wire are the withdrawal and every cause of it Pearl's own
+/// copy lacks, which includes what the creator wrote in the room after Pearl's join was
+/// confirmed and that Pearl never held. Pearl's copy after the hand-over holds exactly those
+/// and nothing else.
+#[tokio::test]
+async fn the_hand_over_sends_the_withdrawal_and_every_cause_of_it_the_invitee_lacks() {
+    let rig = rig().await;
+    let (kira, mina, pearl, joon, room) = (&rig.kira, &rig.mina, &rig.pearl, &rig.joon, rig.room);
+    let chat = write(
+        kira,
+        &room,
+        Kind::Chat,
+        text("what the room said without Pearl"),
+    );
+    let withdrawal = write(kira, &room, Kind::CoopWithdraw, coop_body(&mina.peer));
+    pearl_joins(&rig).await;
+    let join = join_by(mina, &room, mina);
+    exchange(&[kira, mina, joon]).await;
+    let held = |node: &Node| -> std::collections::BTreeSet<EntryHash> {
+        node.host
+            .read_room(&room, |store| {
+                store.set().iter().map(|entry| entry.hash()).collect()
+            })
+            .expect("held")
     };
-    let mut value = serde_json::to_value(&row).expect("a row encodes");
-    assert_eq!(value["hand"], json!("owed"));
-    value.as_object_mut().expect("an object").remove("hand");
-    let old: StoredSent = serde_json::from_value(value).expect("an old row reads");
-    assert_eq!(old.hand, VoidHand::Unseen);
+    let before = held(pearl);
+    let sent: Vec<EntryHash> = mina
+        .host
+        .read_room(&room, |store| void_pushes(store, &join))
+        .expect("held")
+        .expect("the record voids the join")
+        .into_iter()
+        .flatten()
+        .map(|object| verify_entry(object.as_bytes()).expect("an entry").hash())
+        .collect();
+    assert!(
+        !before.contains(&chat.hash()),
+        "premise: Pearl never held the chat"
+    );
+    assert_eq!(
+        sent.last(),
+        Some(&withdrawal.hash()),
+        "the invalidator goes last"
+    );
+    assert!(
+        sent.contains(&chat.hash()),
+        "the chat is a cause of the withdrawal on the creator's chain, so it is sent"
+    );
+    assert_eq!(
+        sent.len(),
+        sent.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        "no object twice"
+    );
+
+    review(mina).await;
+    assert_eq!(hand_of(mina, &join), Some(VoidHand::Taken));
+    let after = held(pearl);
+    let received: std::collections::BTreeSet<EntryHash> =
+        after.difference(&before).copied().collect();
+    assert_eq!(
+        received,
+        sent.into_iter().collect(),
+        "Pearl holds exactly what the hand-over sends"
+    );
 }

@@ -1751,7 +1751,6 @@ fn a_row_that_settled_keeps_its_state_when_a_review_writes_late() {
             at_ms: None,
             terms: None,
             changed: ChangedTerms::default(),
-            hand: VoidHand::default(),
         })
         .map(|()| ((), true))
     })
@@ -2226,7 +2225,6 @@ async fn an_answer_the_closed_sets_cannot_name_is_not_signed_or_told_as_one() {
                 at_ms: None,
                 terms: None,
                 changed: ChangedTerms::default(),
-                hand: VoidHand::default(),
             })
             .map(|()| ((), true))
         })

@@ -729,7 +729,11 @@ fn resolve(
         let left = projection.members().iter().any(|member| {
             member.peer == *local && matches!(member.state, MemberState::Left { .. })
         });
-        if !(ask.handover && left && projection.current_member(&ask.to).is_some()) {
+        // A host that lost its standing (this copy removed it) still owes the invitee of a join
+        // it wrote, which the record voids, the entries that void it: the invitee's copy is
+        // the only one that cannot see them, and no other host has a reason to send them.
+        let owes = ask.handover && super::join::voided_invite_for(store, local, &ask.to).is_some();
+        if !(ask.handover && left && projection.current_member(&ask.to).is_some()) && !owes {
             return Err(SendError::NotMember);
         }
     }

@@ -15,7 +15,7 @@
 //! refusal is a unit value with a fixed sentence: it never carries the
 //! name, the topic or a path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -378,6 +378,14 @@ impl std::fmt::Display for RoomRefusal {
 /// How long what a host told its operator stays in the room's views, in milliseconds.
 const OPERATOR_NOTICE_MS: i64 = 60_000;
 
+/// The rooms whose record changed since a reader last looked.
+#[derive(Debug, Default)]
+pub(super) struct Touched {
+    /// Every room counts: a start, or a switch.
+    pub all: bool,
+    pub rooms: HashSet<RoomId>,
+}
+
 /// This host's rooms: where they live, the live switch, the clock and the writer lease probe.
 pub struct RoomHost {
     data_dir: PathBuf,
@@ -400,6 +408,9 @@ pub struct RoomHost {
     invites: watch::Sender<u64>,
     /// Bumped whenever the stored record of some room grew: the sync half wakes on it.
     record: watch::Sender<u64>,
+    /// Which rooms the record grew in since the join half last looked: the join half reviews
+    /// those, not every room it holds.
+    touched: Mutex<Touched>,
     /// The user configuration file the rooms switch edits; absent: the operator's default
     /// location.
     pub(super) config_path: OnceLock<PathBuf>,
@@ -458,6 +469,11 @@ impl RoomHost {
             peers: RwLock::new(None),
             invites: watch::channel(0).0,
             record: watch::channel(0).0,
+            // The first look after a start is at every room.
+            touched: Mutex::new(Touched {
+                all: true,
+                rooms: HashSet::new(),
+            }),
             config_path: OnceLock::new(),
             shared: Mutex::new(HashMap::new()),
             operator_notice: Mutex::new(None),
@@ -495,15 +511,32 @@ impl RoomHost {
         self.clock.now()
     }
 
-    /// Tell the sync half that the stored record of some room grew: an entry was written or
+    /// Tell the sync half that the stored record of `room` grew: an entry was written or
     /// stored. Cheap and never blocks; changes that follow each other before the receiver looks
-    /// are one change.
+    /// are one change, and the room is kept for the ones that look at rooms.
+    pub fn room_changed(&self, room: &RoomId) {
+        self.touched.lock().rooms.insert(*room);
+        self.wake_record();
+    }
+
+    /// Tell the sync half that the record changed in a way that concerns every room (the switch
+    /// went on or off).
     pub fn record_changed(&self) {
+        self.touched.lock().all = true;
+        self.wake_record();
+    }
+
+    fn wake_record(&self) {
         self.record
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
-    /// A receiver that wakes on every [`Self::record_changed`].
+    /// The rooms that changed since the last call, and whether every room counts as changed.
+    pub(super) fn take_touched(&self) -> Touched {
+        std::mem::take(&mut *self.touched.lock())
+    }
+
+    /// A receiver that wakes on every [`Self::room_changed`] and [`Self::record_changed`].
     #[must_use]
     pub fn watch_record(&self) -> watch::Receiver<u64> {
         self.record.subscribe()
