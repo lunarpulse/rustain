@@ -393,12 +393,16 @@ fn received_asks_are_independent_and_cleared_only_by_their_own_settled_reply() {
     mb.ingest(ok(ask("q1")), &ALLOW, 1);
     mb.ingest(ok(ask("q2")), &ALLOW, 1);
     mb.ingest(ok(text(2, "steer", DeliveryMode::Steer)), &ALLOW, 1);
-    let wanted = mb.reply_wanted();
+    let wanted = mb.reply_wanted(1);
     assert_eq!(wanted.len(), 2, "a steer adds no marker");
     assert!(wanted.iter().all(|(_, to)| *to == AskAddressee::Operator));
     let (first, _) = wanted[0].clone();
     assert!(mb.clear_reply_wanted(&first));
-    assert_eq!(mb.reply_wanted().len(), 1, "the other ask keeps its marker");
+    assert_eq!(
+        mb.reply_wanted(1).len(),
+        1,
+        "the other ask keeps its marker"
+    );
 }
 
 // ---- incarnation, replay, expiry --------------------------------------------------
@@ -468,7 +472,7 @@ fn a_duplicate_schedules_nothing_and_a_reused_id_with_other_content_conflicts() 
 }
 
 #[test]
-fn an_expired_envelope_is_refused_and_its_tombstone_ends_with_its_validity() {
+fn an_expired_envelope_is_refused_and_a_repeat_is_answered_from_what_the_mailbox_holds() {
     let mut mb = mailbox();
     let item = text(2, "m1", DeliveryMode::Steer);
     let short = VerifiedItem {
@@ -483,10 +487,24 @@ fn an_expired_envelope_is_refused_and_its_tombstone_ends_with_its_validity() {
         mb.ingest(short.clone(), &ALLOW, 99),
         IngestOutcome::Duplicate(DeliveryReceipt::Queued)
     );
-    // At the end of the signed validity a replay is refused as expired, and the
-    // tombstone table forgets the id (bounded memory).
+    // At the end of the validity the item is still the mailbox's until it is swept: a
+    // repeat is answered from it, never refused as if it were new.
     assert_eq!(
-        mb.ingest(short, &ALLOW, 100),
+        mb.ingest(short.clone(), &ALLOW, 100),
+        IngestOutcome::Duplicate(DeliveryReceipt::Queued)
+    );
+    assert_eq!(mb.expire(100).len(), 1);
+    assert_eq!(
+        mb.ingest(short, &ALLOW, 101),
+        IngestOutcome::Duplicate(DeliveryReceipt::Refused(RefusalReason::Expired))
+    );
+    // A new id that is already past its horizon is refused as expired.
+    let late = VerifiedItem {
+        item: text(2, "m2", DeliveryMode::Steer),
+        valid_until_ms: 100,
+    };
+    assert_eq!(
+        mb.ingest(late, &ALLOW, 100),
         IngestOutcome::Refused(RefusalReason::Expired)
     );
 }
@@ -1725,6 +1743,62 @@ fn a_held_reply_whose_parent_reservation_is_gone_is_refused_on_release() {
     assert!(mb.activate(Boundary::Idle, 61, false).wake.is_none());
 }
 
+/// An item signed for less than its frame stays valid for is fenced by id for as long as
+/// that frame could still be presented, not only for its own life.
+#[test]
+fn a_decided_id_stays_fenced_past_a_short_item_life_for_the_frame_window() {
+    let mut mb = mailbox();
+    let short = |id: &str| VerifiedItem {
+        item: text(2, id, DeliveryMode::Steer),
+        valid_until_ms: 10_000,
+    };
+    assert!(matches!(
+        mb.ingest(short("s1"), &ALLOW, 1),
+        IngestOutcome::Accepted { .. }
+    ));
+    assert_eq!(mb.expire(10_000).len(), 1);
+    // The item is gone at 10 s; the same submission 60 s on is still the same message.
+    assert!(matches!(
+        mb.ingest(short_until("s1", 200_000), &ALLOW, 70_000),
+        IngestOutcome::Duplicate(DeliveryReceipt::Refused(RefusalReason::Expired))
+    ));
+    // Past twice the frame validity the fence is released.
+    assert!(matches!(
+        mb.ingest(short_until("s1", 400_000), &ALLOW, 131_000),
+        IngestOutcome::Accepted { .. }
+    ));
+}
+
+/// An item that is already past its horizon when it arrives is refused and its id fenced like
+/// any decided one: the same content again is a repeat, different content is a conflict.
+#[test]
+fn an_item_expired_on_arrival_fences_its_id() {
+    let mut mb = mailbox();
+    assert_eq!(
+        mb.ingest(short_until("e1", 5_000), &ALLOW, 5_000),
+        IngestOutcome::Refused(RefusalReason::Expired)
+    );
+    assert_eq!(
+        mb.ingest(short_until("e1", 200_000), &ALLOW, 6_000),
+        IngestOutcome::Duplicate(DeliveryReceipt::Refused(RefusalReason::Expired))
+    );
+    let other = VerifiedItem {
+        item: text(2, "e1", DeliveryMode::Hold),
+        valid_until_ms: 200_000,
+    };
+    assert_eq!(
+        mb.ingest(other, &ALLOW, 6_000),
+        IngestOutcome::Refused(RefusalReason::ConflictingReuse)
+    );
+}
+
+fn short_until(id: &str, until: u64) -> VerifiedItem {
+    VerifiedItem {
+        item: text(2, id, DeliveryMode::Steer),
+        valid_until_ms: until,
+    }
+}
+
 #[test]
 fn asks_waiting_for_our_reply_expire_so_ordinary_traffic_never_closes_new_asks() {
     let limits = MailboxLimits {
@@ -1760,7 +1834,11 @@ fn asks_waiting_for_our_reply_expire_so_ordinary_traffic_never_closes_new_asks()
         mb.ingest(ok(ask("q4")), &ALLOW, 5_000),
         IngestOutcome::Accepted { .. }
     ));
-    assert_eq!(mb.reply_wanted().len(), 1, "only the live ask is wanted");
+    assert_eq!(
+        mb.reply_wanted(5_000).len(),
+        1,
+        "only the live ask is wanted"
+    );
 }
 
 #[test]

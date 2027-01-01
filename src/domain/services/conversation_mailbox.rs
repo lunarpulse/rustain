@@ -55,11 +55,14 @@ impl Default for MailboxLimits {
             session_wakes: 20,
             window_ms: 60_000,
             max_batch: 8,
-            max_tombstones: 4096,
+            // A tombstone lives as long as its item (up to an hour, D-186), so this is
+            // 60 times the 4096 that covered a minute: the same sustained arrival rate
+            // fills it, and a refused id is never forgotten for space.
+            max_tombstones: 4096 * 60,
             max_events: 256,
             max_asks: 256,
             max_attempts: 256,
-            ask_ttl_ms: 300_000,
+            ask_ttl_ms: 3_600_000,
         }
     }
 }
@@ -235,6 +238,13 @@ struct Entry {
     consumed_parent: bool,
     valid_until_ms: u64,
 }
+
+/// The least time a content id stays fenced once it is decided, from the decision. An item
+/// may be signed to live for less than its frame is valid (`lifetime_ms` below the frame's
+/// validity, up to twice 60 s), and a fence that ends with the item would let a copy of that
+/// same submission, still within its frame validity, start a second life. Twice the frame
+/// validity a receiver accepts.
+const MIN_ID_FENCE_MS: u64 = 120_000;
 
 struct Tomb {
     digest: [u8; 32],
@@ -716,12 +726,15 @@ impl ConversationMailbox {
     }
 
     /// Asks addressed to this side still waiting for our reply, each typed and
-    /// independent. An intervening steer or another ask's reply clears none.
+    /// independent. An intervening steer or another ask's reply clears none. An ask past
+    /// its horizon at `now_ms` is not wanted, whether or not anything has since swept it
+    /// out: an idle mailbox must not offer a reply the asking side will refuse.
     #[must_use]
-    pub fn reply_wanted(&self) -> Vec<(AskHandle, AskAddressee)> {
+    pub fn reply_wanted(&self, now_ms: u64) -> Vec<(AskHandle, AskAddressee)> {
         let mut wanted: Vec<_> = self
             .in_asks
             .iter()
+            .filter(|(_, a)| a.until_ms > now_ms)
             .map(|(h, a)| (h.clone(), a.addressee))
             .collect();
         wanted.sort_by(|a, b| a.0.message.cmp(&b.0.message));
@@ -845,7 +858,7 @@ impl ConversationMailbox {
                 Tomb {
                     digest,
                     receipt: receipt.clone(),
-                    until_ms,
+                    until_ms: until_ms.max(self.clock_ms.saturating_add(MIN_ID_FENCE_MS)),
                 },
             );
         }
@@ -887,7 +900,9 @@ impl ConversationMailbox {
             Tomb {
                 digest: entry.digest,
                 receipt: receipt.clone(),
-                until_ms: entry.valid_until_ms,
+                until_ms: entry
+                    .valid_until_ms
+                    .max(self.clock_ms.saturating_add(MIN_ID_FENCE_MS)),
             },
         );
         self.emit(
@@ -931,9 +946,6 @@ impl ConversationMailbox {
         if !self.open || item.destination().incarnation != self.incarnation {
             return IngestOutcome::Refused(RefusalReason::StaleIncarnation);
         }
-        if now_ms >= valid_until_ms {
-            return IngestOutcome::Refused(RefusalReason::Expired);
-        }
         let key = key_of(&item);
         self.quota.note_seen(&key.principal, now_ms);
         let digest = item.digest();
@@ -952,6 +964,11 @@ impl ConversationMailbox {
             } else {
                 IngestOutcome::Refused(RefusalReason::ConflictingReuse)
             };
+        }
+        // Already past its horizon on arrival: refused, and the id is fenced like any other
+        // decided one. Asked after the prior lookup, so a repeat still gets its own answer.
+        if now_ms >= valid_until_ms {
+            return self.refuse_new(&item, digest, RefusalReason::Expired, valid_until_ms);
         }
         if self.tombs.len() >= self.limits.max_tombstones {
             // Safe expiry is uncertain: reject new work rather than forget an id.

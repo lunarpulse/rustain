@@ -615,8 +615,7 @@ fn a_held_message_released_after_thirty_minutes_starts_and_after_an_hour_is_expi
 }
 
 #[test]
-fn a_local_ask_to_this_side_is_answerable_for_its_items_validity_and_a_paired_one_for_five_minutes()
-{
+fn a_local_ask_to_this_side_is_answerable_for_its_items_validity_and_a_paired_one_for_an_hour() {
     let h = Harness::new();
     h.receiver.set_session_policy(Accept::Allow);
     let mut local = h.arrival(B, "ask-local", LocalIntent::Ask(AskAddressee::Agent));
@@ -632,7 +631,7 @@ fn a_local_ask_to_this_side_is_answerable_for_its_items_validity_and_a_paired_on
         IngestOutcome::Accepted { .. }
     ));
     let wanted = |h: &Harness| {
-        let asks = h.receiver.with_mailbox(|mailbox| mailbox.reply_wanted());
+        let asks = h.receiver.reply_wanted();
         let local = asks
             .iter()
             .filter(|(ask, _)| matches!(ask.asker, Principal::Local(_)))
@@ -652,15 +651,15 @@ fn a_local_ask_to_this_side_is_answerable_for_its_items_validity_and_a_paired_on
     tick(&h, "t2");
     assert_eq!(
         wanted(&h),
-        (0, 1),
-        "the paired ask keeps its five minutes; the local one has its item's hour"
+        (1, 1),
+        "the paired ask no longer ends at five minutes"
     );
     h.advance(30 * 60_000);
     tick(&h, "t3");
-    assert_eq!(wanted(&h), (0, 1));
+    assert_eq!(wanted(&h), (1, 1), "thirty-six minutes in, both are open");
     h.advance(HOUR_MS);
     tick(&h, "t4");
-    assert_eq!(wanted(&h), (0, 0));
+    assert_eq!(wanted(&h), (0, 0), "both end within the hour's horizon");
 }
 
 #[test]
@@ -817,6 +816,30 @@ fn a_session_dropped_from_the_first_seen_table_is_a_newcomer_again_never_freer()
     assert_eq!(scheduled.held.len(), 1);
 }
 
+/// An idle receiver: no arrival, release or sweep runs, yet an ask past its horizon is no
+/// longer offered for a reply, at exactly that millisecond.
+#[test]
+fn a_delivered_ask_is_not_offered_for_a_reply_once_its_horizon_has_passed_on_an_idle_receiver() {
+    let h = Harness::new();
+    assert!(matches!(
+        h.inject_paired(
+            1,
+            "ask-idle",
+            DeliveryIntent::Ask(AskAddressee::Operator),
+            true,
+        ),
+        IngestOutcome::Accepted { .. }
+    ));
+    assert_eq!(h.receiver.reply_wanted().len(), 1);
+    h.advance(HOUR_MS - 1);
+    assert_eq!(h.receiver.reply_wanted().len(), 1, "a millisecond before");
+    h.advance(1);
+    assert!(
+        h.receiver.reply_wanted().is_empty(),
+        "at its horizon, with nothing having swept the table"
+    );
+}
+
 #[test]
 fn a_local_ask_ends_with_its_item_even_when_that_is_sooner_than_five_minutes() {
     let h = Harness::new();
@@ -824,10 +847,7 @@ fn a_local_ask_ends_with_its_item_even_when_that_is_sooner_than_five_minutes() {
     let mut short = h.arrival(B, "short", LocalIntent::Ask(AskAddressee::Agent));
     short.lifetime_ms = 60_000;
     h.admit(short);
-    let wanted = || {
-        h.receiver
-            .with_mailbox(|mailbox| mailbox.reply_wanted().len())
-    };
+    let wanted = || h.receiver.reply_wanted().len();
     assert_eq!(wanted(), 1);
     h.advance(59_999);
     h.admit(h.text(C, "t1"));
@@ -1093,7 +1113,7 @@ fn replacing_the_session_retires_everything_and_forgets_policy_asks_and_targets(
     assert!(!h.receiver.target_allowed(&principal(B), incarnation(2)));
     assert!(h.holds_nothing());
     h.receiver.with_mailbox(|mailbox| {
-        assert!(mailbox.reply_wanted().is_empty());
+        assert!(mailbox.reply_wanted(h.now()).is_empty());
         assert_eq!(mailbox.outbound_ask_state(&sent), None);
         let handle = ReadHandle::authorize(ReadScope::Session, old);
         assert!(matches!(

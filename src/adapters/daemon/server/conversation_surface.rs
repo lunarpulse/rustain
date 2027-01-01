@@ -225,9 +225,10 @@ impl ConversationSurface {
     ) {
         use crate::domain::models::roster::{AskFact, HeldFact};
         let handle = ReadHandle::authorize(ReadScope::Session, self.receiver.incarnation());
+        let now = self.receiver.now_ms();
         let (result, wanted) = self
             .receiver
-            .with_mailbox(|mailbox| (mailbox.watch(&handle, None), mailbox.reply_wanted()));
+            .with_mailbox(|mailbox| (mailbox.watch(&handle, None), mailbox.reply_wanted(now)));
         let asks = wanted
             .into_iter()
             .filter_map(|(ask, addressee)| {
@@ -375,7 +376,7 @@ impl ConversationSurface {
         let selector_of = |handle: &AskHandle| hex::encode(handle.asker_incarnation.as_bytes());
         let mut open: Vec<AskHandle> = self
             .receiver
-            .with_mailbox(|mailbox| mailbox.reply_wanted())
+            .reply_wanted()
             .into_iter()
             .map(|(handle, _)| handle)
             .filter(|handle| {
@@ -451,10 +452,11 @@ impl ConversationSurface {
             scope: ReadScope::Session,
             seq: 0,
         });
+        let now = self.receiver.now_ms();
         let (result, wanted) = self.receiver.with_mailbox(|mailbox| {
             (
                 mailbox.watch(&handle, Some(&cursor)),
-                mailbox.reply_wanted(),
+                mailbox.reply_wanted(now),
             )
         });
         // `alias` names a paired peer. An item of a local principal never belongs to

@@ -213,7 +213,7 @@ impl AttemptTracker {
         );
         {
             let mut attempts = self.attempts.lock();
-            // A local session's attempt lives an hour, a paired one minutes: local sends may
+            // An attempt lives an hour or more, local or paired: local sends may
             // hold at most half of the table, so that a paired send always finds the other
             // half. Past it a local send is refused as a full record is.
             if matches!(item.destination().principal.key(), PrincipalKey::Local(_)) {

@@ -427,7 +427,7 @@ impl LocalLink {
         };
         let asker = Principal::Local(entry.scope);
         self.receiver
-            .with_mailbox(|mailbox| mailbox.reply_wanted())
+            .reply_wanted()
             .into_iter()
             .filter(|(handle, _)| handle.asker == asker && handle.asker_incarnation == session)
             .collect()

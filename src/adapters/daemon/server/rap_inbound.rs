@@ -374,7 +374,7 @@ impl crate::adapters::rap::ConversationHost for DaemonConversationHost {
     }
 
     fn reply_wanted(&self) -> Vec<(AskHandle, AskAddressee)> {
-        self.receiver.with_mailbox(|mailbox| mailbox.reply_wanted())
+        self.receiver.reply_wanted()
     }
 
     fn watch(&self, handle: &ReadHandle, cursor: Option<&Cursor>) -> WatchResult {

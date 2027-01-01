@@ -58,7 +58,8 @@ pub struct VerifiedArrival {
     /// wait, that it is still this receiver's qualified grant for the peer.
     pub grant: GrantId,
     pub body: String,
-    /// How long the signed envelope was valid for when it arrived.
+    /// How long the sender signed the item to live, counted from `arrived` (not the
+    /// frame's own validity). Admission cuts it to the receiver's cap for the mode.
     pub valid_for_ms: u64,
     /// When it arrived. The horizon is fixed from this instant, not from whenever the
     /// mailbox is reached.
@@ -519,6 +520,19 @@ impl ConversationReceiver {
         (self.now_ms)()
     }
 
+    /// The asks addressed to this side that are still open at this receiver's clock now:
+    /// one past its horizon is not offered even if nothing has swept it out yet.
+    #[must_use]
+    pub fn reply_wanted(
+        &self,
+    ) -> Vec<(
+        crate::domain::models::conversation_delivery::AskHandle,
+        crate::domain::models::conversation_delivery::AskAddressee,
+    )> {
+        let now = (self.now_ms)();
+        self.with_mailbox(|mailbox| mailbox.reply_wanted(now))
+    }
+
     /// Read or drive the mailbox directly (observation, writer-surface adapters).
     pub fn with_mailbox<R>(&self, f: impl FnOnce(&mut ConversationMailbox) -> R) -> R {
         f(&mut self.state.lock().mailbox)
@@ -602,7 +616,9 @@ impl ConversationReceiver {
         // card that stays open neither extends the first nor retargets an interrupt to
         // a later step.
         let valid_for = crate::adapters::rap::remaining_validity_ms(
-            arrival.valid_for_ms,
+            arrival
+                .valid_for_ms
+                .min(crate::adapters::rap::item_lifetime_cap_ms(arrival.mode)),
             arrival.arrived.elapsed(),
         );
         if valid_for == 0 {

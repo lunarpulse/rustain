@@ -298,7 +298,7 @@ async fn a_fence_that_read_a_revoked_pairing_retires_only_what_that_read_covered
     );
     let asks: Vec<String> = rx.with_mailbox(|mailbox| {
         mailbox
-            .reply_wanted()
+            .reply_wanted(rx.now_ms())
             .into_iter()
             .map(|(handle, _)| handle.message.as_str().to_owned())
             .collect()
@@ -628,6 +628,8 @@ async fn a_stale_card_cannot_release_the_text_that_took_its_message_id() {
         receipt(&rx, &key(1, "m1")),
         Some(DeliveryReceipt::Refused(RefusalReason::Expired))
     ));
+    // A decided id stays fenced for twice the frame validity; past that it is reusable.
+    clock.advance(130_000);
     assert!(accepted(
         &admit(&rx, arrival(1, "m1", DeliveryMode::Hold, "the replacement")).await
     ));
