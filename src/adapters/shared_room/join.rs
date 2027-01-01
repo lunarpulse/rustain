@@ -487,6 +487,14 @@ fn capacity_lost(reason: VoidReason) -> bool {
     )
 }
 
+/// Whether the record voids `join` for the room's capacity now and its author has not said so.
+fn unrefused_loss(store: &RoomStore, join: &EntryHash) -> bool {
+    matches!(
+        store.projected().status(join),
+        Some(EntryStatus::Void(lost)) if lost.by.is_none() && capacity_lost(lost.reason)
+    ) && capacity_refusal(store, join).is_none()
+}
+
 /// The `refused` entry the author of `join` signed for it, whether or not the fold counts it.
 fn capacity_refusal(store: &RoomStore, join: &EntryHash) -> Option<EntryHash> {
     let author = store.set().get(join)?.entry().author.clone();
@@ -555,11 +563,7 @@ fn seen(store: &RoomStore, me: &PeerId) -> Seen {
             continue;
         };
         found.authored = true;
-        if let Some(EntryStatus::Void(lost)) = store.projected().status(&entry.hash())
-            && lost.by.is_none()
-            && capacity_lost(lost.reason)
-            && capacity_refusal(store, &entry.hash()).is_none()
-        {
+        if unrefused_loss(store, &entry.hash()) {
             found.unrefused.push(entry.hash());
         }
         if let Some(by) = invalidator(store, &entry.hash()) {
@@ -2722,7 +2726,9 @@ impl RoomJoin {
         let written = self.host.with_room_mut(room, |store| {
             let mut wrote = false;
             for join in joins {
-                if capacity_refusal(store, join).is_some() {
+                // Verdicts move as entries arrive, and `joins` was read before this lock: say it
+                // only of a join that is still lost to capacity.
+                if !unrefused_loss(store, join) {
                     continue;
                 }
                 match self.record_refusal(store, join, RefusalReason::RoomFull, wall) {

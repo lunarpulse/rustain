@@ -1304,6 +1304,25 @@ async fn a_restart_and_a_second_review_write_the_capacity_refusal_once() {
     ));
 }
 
+/// The verdict is read again under the write lock: a join that is not lost to capacity any more
+/// (here, one that never was) is not said to be.
+#[tokio::test]
+async fn no_capacity_refusal_is_signed_for_a_join_the_record_holds_valid() {
+    let race = capacity_race().await;
+    let winner = if race.mina_lost {
+        race.joon_join
+    } else {
+        race.mina_join
+    };
+    assert!(
+        !race
+            .winner()
+            .join
+            .say_capacity_lost(&race.rig.room, &[winner])
+    );
+    assert_eq!(refusals_of(race.winner(), &race.rig.room, &winner), 0);
+}
+
 /// D-183 for `TooManyMemberships`: the evidence is the memberships the room had over its life,
 /// the ones that ended included. They are in the past of the refusal (the creator's head is
 /// always cited), and a copy holding that past finds the same verdict.
