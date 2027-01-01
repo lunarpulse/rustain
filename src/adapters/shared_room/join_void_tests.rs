@@ -14,7 +14,7 @@ use serde_json::json;
 
 use super::super::super::authority_tests::{Room3, coop_body};
 use super::super::super::fold::{Role, Void};
-use super::super::super::invites::BookFile;
+use super::super::super::invites::{BookFile, MAX_HANDS};
 use super::super::super::tests::{remove_body, text};
 use super::*;
 
@@ -838,6 +838,7 @@ async fn the_hand_over_sends_the_withdrawal_and_every_cause_of_it_the_invitee_la
         .read_room(&room, |store| void_pushes(store, &join))
         .expect("held")
         .expect("the record voids the join")
+        .1
         .into_iter()
         .flatten()
         .map(|object| verify_entry(object.as_bytes()).expect("an entry").hash())
@@ -871,4 +872,188 @@ async fn the_hand_over_sends_the_withdrawal_and_every_cause_of_it_the_invitee_la
         sent.into_iter().collect(),
         "Pearl holds exactly what the hand-over sends"
     );
+}
+
+fn forged(room: &RoomId, join: EntryHash, by: EntryHash, to: &PeerId, at: u8) -> StoredHand {
+    StoredHand {
+        join,
+        by,
+        invite: EntryHash::from_hash(Hash32::of(&[at])),
+        room: *room,
+        to: to.clone(),
+        version: 3,
+        state: VoidHand::Owed,
+    }
+}
+
+/// H1: the host committed the join and the withdrawal arrived, and both notifications were
+/// drained before the room was registered as one to look at. Registering it looks at it.
+#[tokio::test]
+async fn a_room_registered_after_its_notifications_were_drained_is_still_looked_at() {
+    let rig = rig().await;
+    let (kira, mina, pearl, room) = (&rig.kira, &rig.mina, &rig.pearl, rig.room);
+    let withdrawal = write(kira, &room, Kind::CoopWithdraw, coop_body(&mina.peer));
+    let invite = pearl_joins(&rig).await;
+    let join = join_by(mina, &room, mina);
+    review(mina).await;
+    // The window: the room is not registered yet when the withdrawal is committed and drained.
+    *mina.join.interest.lock() = Interest::default();
+    mina.join.gather();
+    *mina.join.pending.lock() = Touched::default();
+    mina.host
+        .ingest(&room, withdrawal)
+        .expect("Mina learns of it");
+    assert!(
+        !mina.join.gather(),
+        "premise: the drain found the room unregistered"
+    );
+    assert_eq!(hand_of(mina, &join), None);
+
+    mina.join.watch_authored(&room);
+    review(mina).await;
+    assert_eq!(hand_of(mina, &join), Some(VoidHand::Taken));
+    review(pearl).await;
+    assert_eq!(
+        pearl.received_state(&invite),
+        ReceivedState::Refused(InviteRefusal::NotAuthority)
+    );
+}
+
+/// H2: a full duty table keeps the room pending, and the room is recorded once a slot frees.
+#[tokio::test]
+async fn a_room_the_full_duty_table_turned_away_is_recorded_when_a_slot_frees() {
+    let rig = rig().await;
+    let (kira, mina, pearl, room) = (&rig.kira, &rig.mina, &rig.pearl, rig.room);
+    let withdrawal = write(kira, &room, Kind::CoopWithdraw, coop_body(&mina.peer));
+    let invite = pearl_joins(&rig).await;
+    let join = join_by(mina, &room, mina);
+    review(mina).await;
+    let elsewhere = Scene::new().room();
+    let stranger = peer(&signer(9));
+    mina.book
+        .update(|file| {
+            for at in 0..MAX_HANDS {
+                let mut hand = forged(
+                    &elsewhere,
+                    EntryHash::from_hash(Hash32::of(&at.to_be_bytes())),
+                    EntryHash::from_hash(Hash32::of(b"by")),
+                    &stranger,
+                    0,
+                );
+                hand.invite = EntryHash::from_hash(Hash32::of(&at.to_be_bytes()));
+                file.owe_hand(hand)?;
+            }
+            Ok(((), true))
+        })
+        .expect("the table fills");
+    mina.host
+        .ingest(&room, withdrawal)
+        .expect("Mina learns of it");
+    review(mina).await;
+    assert_eq!(hand_of(mina, &join), None, "premise: no slot for it");
+
+    // One duty is paid: its slot can be forgotten, and the room is looked at again unasked.
+    mina.book
+        .update(|file| {
+            file.hands[0].state = VoidHand::Taken;
+            Ok(((), true))
+        })
+        .expect("a duty is paid");
+    review(mina).await;
+    assert_eq!(hand_of(mina, &join), Some(VoidHand::Taken));
+    review(pearl).await;
+    assert_eq!(
+        pearl.received_state(&invite),
+        ReceivedState::Refused(InviteRefusal::NotAuthority)
+    );
+}
+
+/// H2: a duty the record no longer owes goes even when its invitee cannot be reached.
+#[tokio::test]
+async fn a_duty_the_record_no_longer_owes_pins_no_slot_when_the_pairing_is_gone() {
+    let rig = rig().await;
+    let (mina, pearl, room) = (&rig.mina, &rig.pearl, rig.room);
+    pearl_joins(&rig).await;
+    let join = join_by(mina, &room, mina);
+    mina.book
+        .update(|file| {
+            file.owe_hand(forged(
+                &room,
+                join,
+                EntryHash::from_hash(Hash32::of(b"by")),
+                &pearl.peer,
+                1,
+            ))?;
+            Ok(((), true))
+        })
+        .expect("written");
+    mina.pairs.revoke(&pearl.signer);
+    review(mina).await;
+    assert!(hands(mina).is_empty(), "the join stands: nothing is owed");
+}
+
+/// H4: the row names the invalidator the closure was sent for, or it is not taken.
+#[tokio::test]
+async fn a_duty_is_taken_only_for_the_invalidator_that_was_sent() {
+    let rig = rig().await;
+    let (kira, mina, pearl, joon, room) = (&rig.kira, &rig.mina, &rig.pearl, &rig.joon, rig.room);
+    let withdrawal = write(kira, &room, Kind::CoopWithdraw, coop_body(&mina.peer));
+    pearl_joins(&rig).await;
+    let join = join_by(mina, &room, mina);
+    exchange(&[kira, mina, joon]).await;
+    rig.net.take_down(&pearl.peer);
+    review(mina).await;
+    assert_eq!(hand_of(mina, &join), Some(VoidHand::Owed));
+    // The row was written for another entry than the record names now.
+    let other = EntryHash::from_hash(Hash32::of(b"an earlier invalidator"));
+    mina.book
+        .update(|file| {
+            file.hands[0].by = other;
+            Ok(((), true))
+        })
+        .expect("written");
+    rig.net.bring_up(&pearl.peer);
+    later(&[mina]).await;
+    review(mina).await;
+    assert!(
+        pearl
+            .host
+            .read_room(&room, |store| store.set().get(&withdrawal.hash()).is_some())
+            .expect("held"),
+        "premise: the closure of the record was sent"
+    );
+    assert_eq!(
+        hand_of(mina, &join),
+        Some(VoidHand::Owed),
+        "a row for another invalidator is not marked taken by it"
+    );
+}
+
+/// H5: a retry that is in flight is not a deadline: the loop has nothing to wake for.
+#[tokio::test]
+async fn a_retry_in_flight_keeps_no_deadline_for_the_loop() {
+    let rig = rig().await;
+    let (kira, mina, pearl, joon, room) = (&rig.kira, &rig.mina, &rig.pearl, &rig.joon, rig.room);
+    write(kira, &room, Kind::CoopWithdraw, coop_body(&mina.peer));
+    pearl_joins(&rig).await;
+    let join = join_by(mina, &room, mina);
+    exchange(&[kira, mina, joon]).await;
+    rig.net.take_down(&pearl.peer);
+    review(mina).await;
+    assert!(waits(mina, &join));
+    rig.net.bring_up(&pearl.peer);
+    later(&[mina]).await;
+    let gate = rig.net.hold_next(&pearl.peer, "push");
+    let pushes = rig.net.count(&pearl.peer, "push");
+    mina.join.work();
+    mina.join.tick().await;
+    until(|| rig.net.count(&pearl.peer, "push") > pushes).await;
+    assert_eq!(
+        mina.join.next_retry(),
+        None,
+        "the attempt met its deadline; nothing is overdue while it is held"
+    );
+    gate.notify_one();
+    mina.join.settled().await;
+    assert_eq!(hand_of(mina, &join), Some(VoidHand::Taken));
 }

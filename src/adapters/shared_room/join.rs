@@ -538,7 +538,7 @@ fn seen(store: &RoomStore, me: &PeerId) -> Seen {
 /// What the invitee of the voided join `join` lacks to void it too: the invalidator after
 /// everything it rests on that the join's own proof did not carry, in pushes of one page each.
 /// `None` while the record does not void the join by a named entry.
-fn void_pushes(store: &RoomStore, join: &EntryHash) -> Option<Vec<Vec<ObjectBytes>>> {
+fn void_pushes(store: &RoomStore, join: &EntryHash) -> Option<(EntryHash, Vec<Vec<ObjectBytes>>)> {
     let by = invalidator(store, join)?;
     let ending = store.set().get(&by)?;
     let known: HashSet<EntryHash> = past(store, join)
@@ -547,11 +547,12 @@ fn void_pushes(store: &RoomStore, join: &EntryHash) -> Option<Vec<Vec<ObjectByte
         .chain(std::iter::once(*join))
         .collect();
     if known.contains(&by) {
-        return Some(Vec::new());
+        return Some((by, Vec::new()));
     }
-    Some(push_pages(store, ending, |entry| {
-        known.contains(&entry.hash())
-    }))
+    Some((
+        by,
+        push_pages(store, ending, |entry| known.contains(&entry.hash())),
+    ))
 }
 
 /// What confirms the join entry `join` of this copy, in the order its pages go: the whole
@@ -1062,7 +1063,7 @@ impl RoomJoin {
                 self.book
                     .change_sent(invite, |held| held.state = SentState::Joined { join })
                     .map_err(|error| link_refusal(&error))?;
-                self.interest.lock().authored.insert(*room);
+                self.watch_authored(room);
                 self.host.invites_changed();
                 Ok(Some(Reply::Proof {
                     join,
@@ -2247,7 +2248,7 @@ impl RoomJoin {
         self.book
             .change_received(&stored.hash, |held| held.state = ReceivedState::Joined)
             .map_err(|error| link_refusal(&error))?;
-        self.interest.lock().cards.insert(stored.room);
+        self.watch_card(&stored.room);
         Ok(())
     }
 
@@ -2286,6 +2287,8 @@ impl RoomJoin {
             return false;
         }
         slot.inflight = true;
+        // The deadline is met by this attempt; the next one is set when it ends.
+        slot.next = None;
         true
     }
 
@@ -2543,29 +2546,32 @@ impl RoomJoin {
                 if hand.state != VoidHand::Owed {
                     return Some(None);
                 }
-                // A pairing that is not there now reaches nobody: the duty waits for it.
-                this.pairings.paired(&hand.to)?;
-                let pushes = this
+                // What is owed is judged first, from one read of the record: the invalidator and
+                // its pages are one thing, and a duty the record no longer owes goes whether or
+                // not its invitee can be reached.
+                let sent = this
                     .host
                     .read_room(&hand.room, |store| void_pushes(store, &join))
                     .ok()?;
-                match pushes {
-                    Some(pushes) => Some(Some((hand, pushes))),
-                    // The record stopped voiding it: nothing is owed unless it does again.
-                    None => {
-                        this.book
-                            .update(|file| {
-                                file.hands.retain(|held| held.join != join);
-                                Ok(((), true))
-                            })
-                            .ok()?;
-                        Some(None)
-                    }
-                }
+                let Some((sent_by, pushes)) = sent else {
+                    let row = hand.by;
+                    this.book
+                        .update(|file| {
+                            file.hands
+                                .retain(|held| !(held.join == join && held.by == row));
+                            Ok(((), true))
+                        })
+                        .ok()?;
+                    this.work();
+                    return Some(None);
+                };
+                // A pairing that is not there now reaches nobody: the duty waits for it.
+                this.pairings.paired(&hand.to)?;
+                Some(Some((hand, sent_by, pushes)))
             })
             .await
             .flatten();
-        let (hand, pushes) = match prepared {
+        let (hand, sent_by, pushes) = match prepared {
             None => return Attempt::Failed,
             Some(None) => return Attempt::Done,
             Some(Some(found)) => found,
@@ -2586,24 +2592,26 @@ impl RoomJoin {
                 _ => return Attempt::Failed,
             }
         }
-        let by = hand.by;
+        // Taken is what was sent: the row says so only where it still names the invalidator
+        // whose pages went out; a row that names another is owed again and is tried again.
         let taken = self
             .blocking(move |this| {
                 this.book
                     .update(|file| {
-                        // What was taken is what was owed when the pages were read.
                         Ok(match file.hands.iter_mut().find(|held| held.join == join) {
-                            Some(held) if held.by == by => {
+                            Some(held) if held.by == sent_by => {
                                 held.state = VoidHand::Taken;
-                                ((), true)
+                                (true, true)
                             }
-                            _ => ((), false),
+                            _ => (false, false),
                         })
                     })
-                    .is_ok()
+                    .unwrap_or(false)
             })
             .await;
         self.host.invites_changed();
+        // A slot that can be forgotten now may let a room that found the table full in.
+        self.work();
         if taken == Some(true) {
             Attempt::Done
         } else {
@@ -2667,6 +2675,19 @@ impl RoomJoin {
         pending.all || !pending.rooms.is_empty()
     }
 
+    /// A join this host wrote is in `room`: its record is looked at from now on, and once now,
+    /// since the room may have changed before it was registered.
+    fn watch_authored(&self, room: &RoomId) {
+        self.interest.lock().authored.insert(*room);
+        self.host.room_changed(room);
+    }
+
+    /// A card of this host is joined in `room`: likewise.
+    fn watch_card(&self, room: &RoomId) {
+        self.interest.lock().cards.insert(*room);
+        self.host.room_changed(room);
+    }
+
     /// Look at the rooms [`Self::gather`] kept: write down the hand-over of every join this
     /// host wrote and the record voids, and end the card of every join of this host's own the
     /// record voids. `true` when a card ended. A room that only posts arrived in is not read
@@ -2695,6 +2716,8 @@ impl RoomJoin {
         };
         let me = self.me().clone();
         let mut ended = false;
+        // Rooms whose duties could not be written down: looked at again when a slot frees.
+        let mut blocked: Vec<RoomId> = Vec::new();
         for room in rooms {
             let Ok(found) = self.host.read_room(&room, |store| seen(store, &me)) else {
                 continue;
@@ -2718,18 +2741,22 @@ impl RoomJoin {
                     .collect();
                 let written = self.book.update(|file| {
                     let mut any = false;
+                    let mut full = false;
                     for duty in duties.iter().cloned() {
                         match file.owe_hand(duty) {
                             Ok(wrote) => any |= wrote,
-                            // Every kept duty is still owed: the rest are found again by the
-                            // next look at the room.
-                            Err(_) => break,
+                            Err(_) => {
+                                full = true;
+                                break;
+                            }
                         }
                     }
-                    Ok(((), any))
+                    Ok((full, any))
                 });
-                if written.is_err() {
-                    tracing::warn!("shared room: a hand-over duty could not be written down");
+                // Every kept duty is still owed, or the book could not be written: the room
+                // stays pending until a duty is paid and a slot frees.
+                if written.unwrap_or(true) {
+                    blocked.push(room);
                 }
             }
             // Only a host whose own copy no longer counts it a member can hold a join void.
@@ -2737,6 +2764,9 @@ impl RoomJoin {
             if held_card && !found.member {
                 ended |= self.refuse_voided_cards(&room);
             }
+        }
+        if !blocked.is_empty() {
+            self.pending.lock().rooms.extend(blocked);
         }
         ended
     }
@@ -2759,14 +2789,14 @@ impl RoomJoin {
                 remaining = true;
                 continue;
             };
-            ended |= self
-                .book
-                .change_received(&held.hash, |card| {
-                    if card.state == ReceivedState::Joined {
-                        card.state = ReceivedState::Refused(reason);
-                    }
-                })
-                .unwrap_or(false);
+            let wrote = self.book.change_received(&held.hash, |card| {
+                if card.state == ReceivedState::Joined {
+                    card.state = ReceivedState::Refused(reason);
+                }
+            });
+            ended |= wrote.as_ref().is_ok_and(|wrote| *wrote);
+            // A card that could not be ended keeps its room watched.
+            remaining |= wrote.is_err();
         }
         if !remaining {
             self.interest.lock().cards.remove(room);
@@ -2815,7 +2845,7 @@ impl RoomJoin {
                     if let Some(join) = self.recorded_join(&sent.room, &sent.hash) {
                         // The record decides: a join in it is never an expired or voided invite.
                         changed |= self.set_sent(&sent.hash, SentState::Joined { join }, true);
-                        self.interest.lock().authored.insert(sent.room);
+                        self.watch_authored(&sent.room);
                     } else if sent.deadline.expired(&now) {
                         changed |= self.set_sent(&sent.hash, SentState::Expired, true);
                     } else if let Some(ended) = self.phase_void(sent) {
