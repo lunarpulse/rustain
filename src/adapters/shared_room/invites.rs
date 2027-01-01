@@ -45,6 +45,8 @@ pub const MAX_RECEIVED: usize = 12;
 pub const MAX_RECEIVED_PER_PEER: usize = 3;
 /// Sent invites kept in all.
 pub const MAX_SENT: usize = 64;
+/// Hand-over duties kept in all: one per join this host wrote that the record voids.
+pub(super) const MAX_HANDS: usize = 1024;
 const BOOK_VERSION: u16 = 1;
 
 /// Why an invite was voided.
@@ -370,6 +372,38 @@ pub(super) struct StoredReceived {
     pub changed: ChangedTerms,
 }
 
+/// How far the duty to hand the invitee of a voided join what voided it has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum VoidHand {
+    /// The record voids the join: the invalidator is owed to the invitee until it takes it.
+    Owed,
+    /// The invitee took the invalidator and its past.
+    Taken,
+}
+
+/// What this host owes the invitee of a join it wrote that the record later voided (AD-2803):
+/// the entry that voided it and what that entry rests on, since the invitee's own copy of the
+/// room cannot see them and would show the join for good.
+///
+/// The duty is keyed by the join, not by the invite row: the row is card history that a full
+/// book forgets, the join is what the record keeps. The duty is found again from the record
+/// (a join this host wrote that it voids), so a row that was forgotten before the duty was
+/// written down costs nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredHand {
+    /// The voided join: the identity of the duty.
+    pub join: EntryHash,
+    /// The entry the record voids it by, when the duty was last judged.
+    pub by: EntryHash,
+    pub invite: EntryHash,
+    pub room: RoomId,
+    pub to: PeerId,
+    pub version: u16,
+    pub state: VoidHand,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredSent {
@@ -398,6 +432,9 @@ pub(super) struct BookFile {
     v: u16,
     pub received: Vec<StoredReceived>,
     pub sent: Vec<StoredSent>,
+    /// The hand-over duties of voided joins, oldest first.
+    #[serde(default)]
+    pub hands: Vec<StoredHand>,
 }
 
 impl Default for BookFile {
@@ -406,6 +443,7 @@ impl Default for BookFile {
             v: BOOK_VERSION,
             received: Vec::new(),
             sent: Vec::new(),
+            hands: Vec::new(),
         }
     }
 }
@@ -451,6 +489,34 @@ impl BookFile {
         }
         self.sent.push(invite);
         Ok(())
+    }
+
+    /// Write down that `duty.join` is voided by `duty.by`, and that its invitee is owed what
+    /// voided it, unless the book already says so. `true` when the book changed. A duty not yet
+    /// taken is never forgotten; a taken one is, oldest first, when the list is full.
+    ///
+    /// # Errors
+    ///
+    /// [`BookError::Full`]: every kept duty is still owed.
+    pub(super) fn owe_hand(&mut self, duty: StoredHand) -> Result<bool, BookError> {
+        if let Some(held) = self.hands.iter_mut().find(|held| held.join == duty.join) {
+            // A different entry voids it now: what was taken is not what the record says.
+            if held.by == duty.by {
+                return Ok(false);
+            }
+            held.by = duty.by;
+            held.state = VoidHand::Owed;
+            return Ok(true);
+        }
+        if self.hands.len() >= MAX_HANDS {
+            let taken = self
+                .hands
+                .iter()
+                .position(|held| held.state == VoidHand::Taken);
+            self.hands.remove(taken.ok_or(BookError::Full)?);
+        }
+        self.hands.push(duty);
+        Ok(true)
     }
 
     /// End every received card that is still open and whose own time has run out: shown as
@@ -577,7 +643,11 @@ fn read_book(rooms: &Path) -> Result<BookFile, BookError> {
     }
     let bytes = read_private(&path, MAX_BOOK_BYTES)?;
     let book: BookFile = serde_json::from_slice(&bytes).map_err(|_| BookError::Corrupt)?;
-    if book.v != BOOK_VERSION || book.received.len() > MAX_RECEIVED || book.sent.len() > MAX_SENT {
+    if book.v != BOOK_VERSION
+        || book.received.len() > MAX_RECEIVED
+        || book.sent.len() > MAX_SENT
+        || book.hands.len() > MAX_HANDS
+    {
         return Err(BookError::Corrupt);
     }
     Ok(book)

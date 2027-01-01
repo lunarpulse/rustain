@@ -239,7 +239,7 @@ impl RoomHost {
         match self.stops_in(store, &signer) {
             Ok(true) => {
                 self.admission().invalidate();
-                self.record_changed();
+                self.room_changed(store.room());
             }
             Ok(false) | Err(Act::Stale) => {}
             Err(Act::Refused(refusal)) => {
@@ -292,7 +292,7 @@ impl RoomHost {
             match write(store, &signer) {
                 Ok(()) => {
                     self.admission().invalidate();
-                    self.record_changed();
+                    self.room_changed(room);
                     self.stops_after(store);
                     return Ok(());
                 }

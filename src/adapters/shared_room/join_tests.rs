@@ -2936,3 +2936,6 @@ fn the_new_void_reasons_of_the_record_refuse_a_join_with_the_words_the_closed_se
     assert_eq!(refusal_reason(JoinRefusal::Archived), None);
     assert_eq!(refusal_reason(JoinRefusal::Ended), None);
 }
+
+#[path = "join_void_tests.rs"]
+mod void;

@@ -700,7 +700,7 @@ impl RoomHost {
                         RoomAction::Details { .. } | RoomAction::Share { .. } | RoomAction::Unshare
                     ) {
                         self.admission().invalidate();
-                        self.record_changed();
+                        self.room_changed(&room);
                         self.stops_after(store);
                     }
                     return Ok(view);
@@ -1138,7 +1138,7 @@ impl RoomHost {
             match self.say(store, &signer, &say) {
                 Ok(entry) => {
                     self.admission().invalidate();
-                    self.record_changed();
+                    self.room_changed(&room);
                     self.stops_after(store);
                     return Ok(entry);
                 }
@@ -1338,7 +1338,7 @@ impl RoomHost {
             match self.wake(store, &signer, naming, class, reason) {
                 Ok(()) => {
                     self.admission().invalidate();
-                    self.record_changed();
+                    self.room_changed(room);
                     return Ok(());
                 }
                 Err(Act::Refused(refusal)) => return Err(refusal),
@@ -1849,7 +1849,7 @@ impl RoomHost {
                     Ok(delta) => {
                         if delta.changed() {
                             self.admission().invalidate();
-                            self.record_changed();
+                            self.room_changed(room);
                         }
                         let named = self.heard(store, &delta.stored);
                         done = Some((delta, named));
@@ -1893,7 +1893,7 @@ impl RoomHost {
                     Ok(batch) => {
                         if batch.changed() {
                             self.admission().invalidate();
-                            self.record_changed();
+                            self.room_changed(room);
                         }
                         let named = self.heard(store, &batch.stored);
                         done = Some((batch, named));
@@ -1905,7 +1905,7 @@ impl RoomHost {
                     Err(error) => {
                         // What was stored before the refusal is real: tell the others.
                         self.admission().invalidate();
-                        self.record_changed();
+                        self.room_changed(room);
                         return Err(write_refusal(error));
                     }
                 }

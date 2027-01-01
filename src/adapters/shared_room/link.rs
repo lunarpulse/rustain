@@ -729,7 +729,11 @@ fn resolve(
         let left = projection.members().iter().any(|member| {
             member.peer == *local && matches!(member.state, MemberState::Left { .. })
         });
-        if !(ask.handover && left && projection.current_member(&ask.to).is_some()) {
+        // A host that lost its standing (this copy removed it) still owes the invitee of a join
+        // it wrote, which the record voids, the entries that void it: the invitee's copy is
+        // the only one that cannot see them, and no other host has a reason to send them.
+        let owes = ask.handover && super::join::voided_invite_for(store, local, &ask.to).is_some();
+        if !(ask.handover && left && projection.current_member(&ask.to).is_some()) && !owes {
             return Err(SendError::NotMember);
         }
     }
@@ -755,8 +759,16 @@ fn resolve(
         let (key, recorded) = recorded(store, member).ok_or(SendError::NoRoute)?;
         (key, paired.or(recorded))
     } else {
-        // Bootstrap: a paired peer that is not a member, for an invite this host sent it.
-        let named = ask.invite.ok_or(SendError::NotMember)?;
+        // Bootstrap: a paired peer that is not a member, for an invite this host sent it. A
+        // hand-over push names no invite: the join this host wrote for the peer and the record
+        // voids is what makes it owed what voided the join.
+        let named = match ask.invite {
+            Some(named) => named,
+            None if ask.handover => {
+                super::join::voided_invite_for(store, local, &ask.to).ok_or(SendError::NotMember)?
+            }
+            None => return Err(SendError::NotMember),
+        };
         projection
             .invites()
             .iter()
