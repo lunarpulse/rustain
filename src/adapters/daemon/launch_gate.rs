@@ -145,14 +145,9 @@ impl LaunchGate for DaemonLaunchGate {
                     .to_owned(),
             );
         }
-        // A worker's attempts cannot be reserved against the daily cap yet, so with one
-        // configured nothing is started rather than spent beyond it unseen.
-        if self.config.load().budget.daily_limit_usd.is_some() {
-            return refuse(
-                "A daily spend cap is configured and a worker's spend cannot be reserved against it."
-                    .to_owned(),
-            );
-        }
+        // A daily spend cap does not refuse the launch here: every provider attempt of the worker
+        // holds its worst case against the cap before it is sent (`DailyFunding`), and is refused
+        // there when it does not fit or cannot be priced.
         // The launch is the one the writer who holds the lease decided: not any writer, and not
         // a call no writer decided.
         let decided_by_live_lease = match (facts.lease, self.lease_live.get()) {
@@ -239,15 +234,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_daily_cap_refuses_the_launch() {
+    async fn a_daily_cap_does_not_refuse_the_launch_its_attempts_are_reserved_instead() {
         let mut config = crate::domain::models::AppConfig::default();
         config.budget.daily_limit_usd = Some(1.0);
         let gate = DaemonLaunchGate::new(Arc::new(arc_swap::ArcSwap::from_pointee(config)));
         gate.bind_lease(Arc::new(|_| true));
         assert!(
-            gate.admit(&facts(Some(1)), LaunchStage::Call)
+            gate.admit(&facts(Some(1)), LaunchStage::BeforeStart)
                 .await
-                .is_err()
+                .is_ok()
         );
     }
 }

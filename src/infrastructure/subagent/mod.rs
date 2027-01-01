@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 pub mod authority_trust;
 pub mod child_budget;
+pub mod daily_funding;
 pub mod live_children;
 #[cfg(feature = "local-engage")]
 pub mod local_engagement;
@@ -19,6 +20,7 @@ pub mod session_history;
 pub mod spool;
 
 pub use child_budget::{BudgetStop, ChildBudgetPolicy, ChildSpend, Reservation};
+pub use daily_funding::{DailyFunding, DailyGrant, DailyStop};
 pub use live_children::{
     DEFAULT_GLOBAL_LIVE_CHILDREN, DEFAULT_PARENT_LIVE_CHILDREN, FanOutRefusal, FanOutScope,
     LiveChildLimiter, LiveChildPermit,

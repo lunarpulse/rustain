@@ -28,7 +28,7 @@ use crate::domain::models::{
 use crate::domain::ports::local_trace::{TraceRecorder, warn_recording_failed_once};
 use crate::domain::ports::{StreamingProvider, UsageLedgerPort};
 
-use crate::infrastructure::subagent::{ChildSpend, Reservation};
+use crate::infrastructure::subagent::{ChildSpend, DailyGrant, Reservation};
 
 use super::event_bus::EventBus;
 
@@ -527,6 +527,28 @@ impl ChildRouting {
                 }
                 None => None,
             };
+            // The host's daily spend cap holds the same worst case until this attempt's row is
+            // in the ledger (Story 26.11). A request it refuses reserves nothing on the child.
+            let daily_grant = match self.budget.as_ref().and_then(|budget| budget.daily()) {
+                Some(daily) => match daily
+                    .admit(
+                        &planned.provider.provider_id(),
+                        &options.model,
+                        (estimated_request_tokens(messages, options) as u64).saturating_mul(3),
+                        u64::from(options.max_tokens),
+                    )
+                    .await
+                {
+                    Ok(grant) => grant,
+                    Err(stop) => {
+                        if let Some(grant) = room_grant {
+                            grant.release();
+                        }
+                        return Err(self.stop(events, &StopCause::Refused(stop.words())));
+                    }
+                },
+                None => None,
+            };
             // The reservation covers the worst case of THIS request on the route
             // that will serve it; a request that does not fit is never sent.
             let reservation = match &self.budget {
@@ -539,6 +561,9 @@ impl ChildRouting {
                     Ok(reservation) => Some(reservation),
                     Err(stop) => {
                         if let Some(grant) = room_grant {
+                            grant.release();
+                        }
+                        if let Some(grant) = daily_grant {
                             grant.release();
                         }
                         return Err(
@@ -555,11 +580,15 @@ impl ChildRouting {
             let mut receipt = self.receipt(planned, &options.model);
             receipt.reservation = reservation;
             receipt.room = room_grant;
+            receipt.daily = daily_grant;
             #[cfg(feature = "local-engage")]
             if let Some(gate) = &self.dispatch_gate
                 && !gate()
             {
                 // Revoked before the first call: the admitted attempt settles unused.
+                if let Some(grant) = receipt.daily.take() {
+                    grant.release();
+                }
                 receipt.fail_open();
                 receipt.settle().await?;
                 return Err(self.stop(
@@ -639,6 +668,7 @@ impl ChildRouting {
             pending: self.pending.clone(),
             reservation: None,
             room: None,
+            daily: None,
             child: self.child.as_ref().map(|child_id| ChildAttribution {
                 child_id: child_id.clone(),
                 operation: self.operations,
@@ -757,6 +787,9 @@ pub struct AttemptReceipt {
     reservation: Option<Reservation>,
     /// Story 28.6: the same operation's share of the room's account, settled with the row.
     room: Option<super::room_dispatch::RoomGrant>,
+    /// Story 26.11: the same operation's hold on the daily spend cap, kept until its row is
+    /// in the ledger. An attempt of unknown usage is written with the hold's worst case.
+    daily: Option<DailyGrant>,
     child: Option<ChildAttribution>,
     span: Option<AttemptSpan>,
 }
@@ -879,7 +912,16 @@ impl AttemptReceipt {
             span.freeze(OperationOutcome::Aborted);
             span
         });
-        let entry = self.entry();
+        let mut entry = self.entry();
+        if entry.provenance != Some(UsageProvenance::Observed)
+            && let Some(grant) = &self.daily
+        {
+            // Unknown usage is never free: under the daily cap the row carries the worst case.
+            entry.usage = TokenUsage {
+                parent_ctx: self.parent_ctx,
+                ..grant.worst_case_usage().clone()
+            };
+        }
         // The allowance is settled with the row: measured counters when proved,
         // else the whole reservation (unknown usage is never free).
         let measured =
@@ -890,6 +932,7 @@ impl AttemptReceipt {
         if let Some(grant) = self.room.take() {
             grant.settle(measured);
         }
+        let daily = self.daily.take();
         let Some(ledger) = self.ledger.take() else {
             if let Some(span) = span {
                 span.record();
@@ -905,10 +948,17 @@ impl AttemptReceipt {
         let (done, written) = tokio::sync::oneshot::channel();
         // The span follows its receipt row, never the other way round.
         let handle = runtime.spawn(async move {
-            let result = ledger.append(entry).await.map_err(|error| {
-                tracing::warn!("child usage receipt could not be appended: {error}");
-                RECEIPT_FAILED.to_owned()
-            });
+            let append = async {
+                ledger.append(entry).await.map_err(|error| {
+                    tracing::warn!("child usage receipt could not be appended: {error}");
+                    RECEIPT_FAILED.to_owned()
+                })
+            };
+            // The daily hold is given back only by the row that replaces it.
+            let result = match daily {
+                Some(grant) => grant.settle(append).await,
+                None => append.await,
+            };
             if let Some(span) = span {
                 span.record();
             }
@@ -2098,6 +2148,7 @@ mod turn_tests {
             pending: Arc::default(),
             reservation: None,
             room: None,
+            daily: None,
             child: None,
             span: AttemptSpan::start(recorder.clone(), trace_id.to_owned(), "sess"),
         }
