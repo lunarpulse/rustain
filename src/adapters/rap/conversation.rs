@@ -7,7 +7,7 @@
 //!   incarnation (§2). The sender obtains it fresh before every submission.
 //! * **content**: one message. The signature covers the intended receiver, both
 //!   incarnations, thread, message id, typed intent (and a reply's parent),
-//!   delivery mode and text, so a replay into another session or a retargeted
+//!   delivery mode, item lifetime and text, so a replay into another session or a retargeted
 //!   copy fails verification or the incarnation check before any effect.
 //! * **receipt**: body-free, receiver to sender, for evidence that settles after
 //!   the immediate verdict (a consent card answered late, provider admission, a
@@ -57,10 +57,31 @@ use crate::domain::ports::{PeerTransport, PeerTransportError};
 
 /// The one wire version. An unknown version is refused, never guessed at.
 pub const WIRE_VERSION: u32 = 1;
-/// Signed validity of one conversation frame, in wall milliseconds.
+/// Signed validity of one conversation frame, in wall milliseconds: how long the *frame*
+/// may take to reach its receiver. It bounds acceptance and replay, never how long the
+/// message it carries may wait afterwards (that is the item lifetime, below).
 pub const FRAME_TTL_MS: i64 = 60_000;
-/// How long late authenticated evidence for one attempt is still attributed to it.
-pub const OBSERVE_HORIZON_MS: u64 = 300_000;
+/// The longest a paired message lives at its receiver, from the instant its frame
+/// arrives (D-186): held for consent or release, queued or not yet delivered. This is the
+/// receiver's cap on the signed `lifetime_ms` and what a sender asks for by default.
+pub const ITEM_LIFETIME_MS: u64 = 3_600_000;
+/// The life of an interrupt, which stays the frame limit: an interrupt is bound to the
+/// step that ran when it was sent, and a held one is stale long before an hour is out.
+pub const INTERRUPT_LIFETIME_MS: u64 = 60_000;
+/// What the receiver allows `mode` to live: a signed lifetime above it is cut to it.
+#[must_use]
+pub fn item_lifetime_cap_ms(mode: DeliveryMode) -> u64 {
+    match mode {
+        DeliveryMode::Interrupt => INTERRUPT_LIFETIME_MS,
+        _ => ITEM_LIFETIME_MS,
+    }
+}
+/// How long late authenticated evidence for one attempt is still attributed to it: the item
+/// lifetime, plus the time the sender needs to reach the receiver (a hello and one frame,
+/// each valid for [`FRAME_TTL_MS`]). The receiver's lifetime runs from the frame's arrival,
+/// after the attempt began, so an observation of exactly the lifetime would end before
+/// the receiver could tell the sender the item expired.
+pub const OBSERVE_HORIZON_MS: u64 = ITEM_LIFETIME_MS + 2 * FRAME_TTL_MS as u64;
 /// Attempts this process keeps observable; a live uncertainty is never evicted
 /// before its observation horizon.
 const MAX_TRACKED: usize = crate::adapters::conversation::attempts::MAX_TRACKED_ATTEMPTS;
@@ -124,6 +145,10 @@ pub struct ContentBody {
     /// else: a frame bound to a grant that is no longer the receiver's current one
     /// (revoked, replaced by a re-pairing) is refused before any effect.
     pub grant: GrantId,
+    /// How long the sender wants the message to live at the receiver once its frame has
+    /// arrived, in milliseconds. Signed with everything else, so it cannot be changed in
+    /// transit; the receiver cuts it to [`item_lifetime_cap_ms`] and refuses zero.
+    pub lifetime_ms: u64,
     pub body: String,
 }
 
@@ -217,7 +242,8 @@ pub struct ContentArrival {
     /// The grant the sender signed the content for.
     pub grant: GrantId,
     pub body: String,
-    /// How long the signed envelope was valid for when it arrived.
+    /// How long the sender signed the *item* to live from `arrived`. Not the frame's
+    /// validity, and not yet capped: the receiver cuts it to its own cap.
     pub valid_for_ms: u64,
     /// When it arrived. The receiver takes elapsed time off `valid_for_ms` at the
     /// instant it fixes the validity horizon, so no delay between the wire and the
@@ -794,6 +820,7 @@ impl ConversationLink {
             from_incarnation: item.source_incarnation(),
             to_incarnation: item.destination().incarnation,
             grant,
+            lifetime_ms: item_lifetime_cap_ms(item.mode()),
             body: item.body().to_owned(),
         })
     }
@@ -1129,13 +1156,18 @@ impl ConversationWire {
                 message: parent.message,
             }),
         };
-        // The signed validity is taken as signed or not at all: one longer than this
+        // The frame's validity is taken as signed or not at all: one longer than this
         // receiver will honour is refused, not accepted with a shorter horizon.
         let signed_for_ms = not_after.saturating_sub(now_ms);
         if signed_for_ms > MAX_SIGNED_VALIDITY_MS {
             return Handled::refuse(FrameRefusal::Malformed);
         }
-        let valid_for = u64::try_from(signed_for_ms).unwrap_or(0);
+        // How long the item lives is the signed lifetime, not the frame's validity. Zero
+        // is no lifetime at all. One above the cap is the sender asking for more than this
+        // receiver gives: the receiver's admission cuts it, and never the other way round.
+        if content.lifetime_ms == 0 {
+            return Handled::refuse(FrameRefusal::Malformed);
+        }
         let grant = paired.grant.clone();
         // Bound decisions in flight per peer before any card or mailbox effect.
         let Some(in_flight) = self.begin_content(&peer) else {
@@ -1152,7 +1184,7 @@ impl ConversationWire {
             destination_incarnation: content.to_incarnation,
             grant: content.grant.clone(),
             body: content.body,
-            valid_for_ms: valid_for,
+            valid_for_ms: content.lifetime_ms,
             arrived,
         };
         let (tx, mut rx) = oneshot::channel();

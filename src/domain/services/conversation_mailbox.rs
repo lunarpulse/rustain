@@ -55,11 +55,14 @@ impl Default for MailboxLimits {
             session_wakes: 20,
             window_ms: 60_000,
             max_batch: 8,
-            max_tombstones: 4096,
+            // A tombstone lives as long as its item (up to an hour, D-186), so this is
+            // 60 times the 4096 that covered a minute: the same sustained arrival rate
+            // fills it, and a refused id is never forgotten for space.
+            max_tombstones: 4096 * 60,
             max_events: 256,
             max_asks: 256,
             max_attempts: 256,
-            ask_ttl_ms: 300_000,
+            ask_ttl_ms: 3_600_000,
         }
     }
 }

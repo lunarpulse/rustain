@@ -615,8 +615,7 @@ fn a_held_message_released_after_thirty_minutes_starts_and_after_an_hour_is_expi
 }
 
 #[test]
-fn a_local_ask_to_this_side_is_answerable_for_its_items_validity_and_a_paired_one_for_five_minutes()
-{
+fn a_local_ask_to_this_side_is_answerable_for_its_items_validity_and_a_paired_one_for_an_hour() {
     let h = Harness::new();
     h.receiver.set_session_policy(Accept::Allow);
     let mut local = h.arrival(B, "ask-local", LocalIntent::Ask(AskAddressee::Agent));
@@ -652,15 +651,15 @@ fn a_local_ask_to_this_side_is_answerable_for_its_items_validity_and_a_paired_on
     tick(&h, "t2");
     assert_eq!(
         wanted(&h),
-        (0, 1),
-        "the paired ask keeps its five minutes; the local one has its item's hour"
+        (1, 1),
+        "the paired ask no longer ends at five minutes"
     );
     h.advance(30 * 60_000);
     tick(&h, "t3");
-    assert_eq!(wanted(&h), (0, 1));
+    assert_eq!(wanted(&h), (1, 1), "thirty-six minutes in, both are open");
     h.advance(HOUR_MS);
     tick(&h, "t4");
-    assert_eq!(wanted(&h), (0, 0));
+    assert_eq!(wanted(&h), (0, 0), "both end within the hour's horizon");
 }
 
 #[test]

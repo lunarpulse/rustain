@@ -58,7 +58,8 @@ pub struct VerifiedArrival {
     /// wait, that it is still this receiver's qualified grant for the peer.
     pub grant: GrantId,
     pub body: String,
-    /// How long the signed envelope was valid for when it arrived.
+    /// How long the sender signed the item to live, counted from `arrived` (not the
+    /// frame's own validity). Admission cuts it to the receiver's cap for the mode.
     pub valid_for_ms: u64,
     /// When it arrived. The horizon is fixed from this instant, not from whenever the
     /// mailbox is reached.
@@ -602,7 +603,9 @@ impl ConversationReceiver {
         // card that stays open neither extends the first nor retargets an interrupt to
         // a later step.
         let valid_for = crate::adapters::rap::remaining_validity_ms(
-            arrival.valid_for_ms,
+            arrival
+                .valid_for_ms
+                .min(crate::adapters::rap::item_lifetime_cap_ms(arrival.mode)),
             arrival.arrived.elapsed(),
         );
         if valid_for == 0 {
